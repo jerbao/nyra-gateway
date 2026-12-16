@@ -31,6 +31,8 @@ On Claude subscription groups (`channel_id: claude`, `connection_type: subscript
 
 `PATCH /accounts/{id}` with `{"draining": true}` puts a credential in the `draining` state: it stays enabled and keeps serving requests whose affinity already resolved to it, but it takes no new chats. `{"enabled": true}` clears the draining state, `{"enabled": false}` clears it and disables the credential at once. A draining credential is disabled automatically once it has been idle for longer than the affinity TTL.
 
+The quota sweep (every minute) drains a credential on its own when an `account` window of its observation reaches 90% and its reset time is known and still ahead, so the chats already bound to it keep their prompt cache for the last 10% while new chats go to the other credentials. It never drains the last serving credential of a group. An automatic drain ends when no window is at 90% any more (the quota reset), and it never disables the credential. A manual drain stays manual, and `{"draining": true}` on an automatic drain makes it manual. `{"enabled": true}` on an automatic drain lasts until the next sweep, which drains the credential again while it is still at 90%. `GPTLOAD_PLUGIN_NYRA_AUTO_DRAIN=off` turns the automatic drain off and the next sweep releases the drains it made.
+
 ## Local build
 
 ```sh

@@ -23,6 +23,8 @@ const (
 type drainEntry struct {
 	GroupID uint      `json:"group_id"`
 	LastHit time.Time `json:"last_hit"`
+	// Auto marks a drain set by the quota sweep: it ends when the quota resets, never by disabling the credential.
+	Auto bool `json:"auto,omitzero"`
 }
 
 // drainSet is the credentials that take no new chats; the zero value is usable and memory-only.
@@ -81,6 +83,27 @@ func (d *drainSet) set(id, groupID uint, now time.Time) error {
 	return d.saveLocked()
 }
 
+func (d *drainSet) get(id uint) (drainEntry, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.entries[id]
+	return entry, ok
+}
+
+// setAuto drains id for the quota sweep unless it already drains; a manual drain is never turned into an auto one.
+func (d *drainSet) setAuto(id, groupID uint, now time.Time) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.entries == nil {
+		d.entries = map[uint]drainEntry{}
+	}
+	if _, ok := d.entries[id]; ok {
+		return false, nil
+	}
+	d.entries[id] = drainEntry{GroupID: groupID, LastHit: now, Auto: true}
+	return true, d.saveLocked()
+}
+
 func (d *drainSet) clear(id uint) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -91,12 +114,12 @@ func (d *drainSet) clear(id uint) error {
 	return d.saveLocked()
 }
 
-// sweep disables every entry idle for longer than ttl and forgets it; a failed disable is retried next sweep.
+// sweep disables every manual entry idle for longer than ttl and forgets it; a failed disable is retried next sweep.
 func (d *drainSet) sweep(now time.Time, ttl time.Duration, disable func(groupID, credentialID uint) error) {
 	d.mu.Lock()
 	expired := map[uint]drainEntry{}
 	for id, entry := range d.entries {
-		if now.Sub(entry.LastHit) > ttl {
+		if !entry.Auto && now.Sub(entry.LastHit) > ttl {
 			expired[id] = entry
 		}
 	}
@@ -179,6 +202,7 @@ func (a *api) sweepDraining(now time.Time) {
 	if snapshot := a.deps.Manager.Current(); snapshot != nil && snapshot.Settings.AffinityTTL > 0 {
 		ttl = snapshot.Settings.AffinityTTL
 	}
+	a.autoDrain(context.Background(), now)
 	a.drain.sweep(now, ttl, func(groupID, credentialID uint) error {
 		return a.disableCredential(context.Background(), groupID, credentialID)
 	})
