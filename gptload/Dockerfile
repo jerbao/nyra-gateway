@@ -35,7 +35,9 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -p 8 \
 
 FROM ${RUNTIME_IMAGE} AS runtime
 WORKDIR /app
-RUN apk add --no-cache ca-certificates tzdata \
+# upgrade instead of pinned versions: Alpine drops old revisions, which would break the scheduled build
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates tzdata \
     && addgroup -S -g 10001 gpt-load \
     && adduser -S -D -H -u 10001 -G gpt-load gpt-load \
     && mkdir -p /app/data \
