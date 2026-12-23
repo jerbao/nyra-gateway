@@ -35,5 +35,5 @@ On Claude subscription groups (`channel_id: claude`, `connection_type: subscript
 
 ```sh
 docker build --target smoke -f gptload/Dockerfile .
-docker build --build-arg GPTLOAD_TAG=v2.0.0-rc.69 -f gptload/Dockerfile -t gpt-load-bundle .
+docker build --build-arg GPTLOAD_TAG=v2.0.0-rc.72 -f gptload/Dockerfile -t gpt-load-bundle .
 ```
