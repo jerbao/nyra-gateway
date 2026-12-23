@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"gpt-load/internal/channel"
@@ -141,6 +142,42 @@ func TestCacheTTLEnvOffWithSpacesUntouched(t *testing.T) {
 	in := []byte(ttlBody5m)
 	out, changed := (&plugin{}).RewriteRequestBody(protocol.Anthropic, subGroup(), in)
 	if changed || !bytes.Equal(out, []byte(ttlBody5m)) {
+		t.Fatalf("changed=%v out=%s", changed, out)
+	}
+}
+
+func markerBody(ttls ...string) []byte {
+	blocks := make([]string, len(ttls))
+	for i, ttl := range ttls {
+		blocks[i] = `{"type":"text","text":"s","cache_control":{"type":"ephemeral","ttl":"` + ttl + `"}}`
+	}
+	return []byte(`{"system":[` + strings.Join(blocks, ",") + `]}`)
+}
+
+func TestCacheTTLRewritesUpToMaxMarkers(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []byte
+	}{
+		{"four to rewrite", markerBody("5m", "5m", "5m", "5m")},
+		{"five markers, one already 1h", markerBody("1h", "5m", "5m", "5m", "5m")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, changed := (&plugin{}).RewriteRequestBody(protocol.Anthropic, subGroup(), c.in)
+			want := bytes.ReplaceAll(c.in, []byte(`"5m"`), []byte(`"1h"`))
+			if !changed || !reflect.DeepEqual(decode(t, out), decode(t, want)) {
+				t.Fatalf("changed=%v out=%s", changed, out)
+			}
+		})
+	}
+}
+
+func TestCacheTTLOverMaxMarkersUntouched(t *testing.T) {
+	in := markerBody("5m", "5m", "5m", "5m", "5m")
+	orig := append([]byte(nil), in...)
+	out, changed := (&plugin{}).RewriteRequestBody(protocol.Anthropic, subGroup(), in)
+	if changed || !bytes.Equal(out, orig) || !bytes.Equal(in, orig) {
 		t.Fatalf("changed=%v out=%s", changed, out)
 	}
 }

@@ -16,6 +16,9 @@ import (
 
 const subscriptionCacheTTLEnv = "GPTLOAD_PLUGIN_NYRA_SUBSCRIPTION_CACHE_TTL"
 
+// Anthropic accepts at most 4 cache breakpoints, and each rewrite copies the whole body.
+const maxCacheMarkers = 4
+
 // On a subscription the write TTL does not change quota, so the longer TTL only buys reuse.
 func (*plugin) RewriteRequestBody(value protocol.Protocol, group state.GroupView, body []byte) ([]byte, bool) {
 	if strings.TrimSpace(os.Getenv(subscriptionCacheTTLEnv)) == "off" {
@@ -62,7 +65,7 @@ func forceCacheTTL(body []byte, ttl string) ([]byte, bool) {
 		})
 		return true
 	})
-	if len(paths) == 0 {
+	if len(paths) == 0 || len(paths) > maxCacheMarkers {
 		return body, false
 	}
 	out := append([]byte(nil), body...)
