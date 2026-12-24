@@ -31,8 +31,19 @@ func quotaHot(acc account, now time.Time) bool {
 	return false
 }
 
-// autoDrain drains accounts whose quota crossed the threshold and undrains its own entries once the quota reset,
-// so bound chats keep their cache on the account while new chats go to the others.
+// hasOtherReady is stricter than hasOtherServing: the other account must also have quota left.
+func hasOtherReady(accounts []account, target *account) bool {
+	for _, other := range accounts {
+		// State is from the start of the sweep; Draining also covers a drain made in this sweep.
+		if other.ID != target.ID && other.groupID == target.groupID && !other.Draining && other.State == "ready" {
+			return true
+		}
+	}
+	return false
+}
+
+// autoDrain drains accounts whose quota crossed the threshold and undrains its own entries once the quota reset
+// or no other account of the group has quota left, so bound chats keep their cache on the account while new chats go to the others.
 func (a *api) autoDrain(ctx context.Context, now time.Time) {
 	enabled := strings.TrimSpace(os.Getenv(autoDrainEnv)) != "off"
 	a.patchMu.Lock()
@@ -50,18 +61,16 @@ func (a *api) autoDrain(ctx context.Context, now time.Time) {
 		hot := quotaHot(*acc, now)
 		entry, drained := a.drain.get(acc.credentialID)
 		switch {
-		case drained && entry.Auto && (!hot || !enabled):
+		case drained && entry.Auto && (!hot || !enabled || !hasOtherReady(accounts, acc)):
 			if err := a.drain.clear(acc.credentialID); err != nil {
 				logrus.Warnf("nyra plugin: auto undrain %s: %v", acc.Label, err)
-				continue
 			}
 			acc.Draining = false
-			logrus.Infof("nyra plugin: quota reset, %s takes new chats again", acc.Label)
-		case enabled && !drained && hot && acc.Enabled && acc.State != "reauth_required" && hasOtherServing(accounts, acc):
+			logrus.Infof("nyra plugin: auto drain of %s ended, it takes new chats again", acc.Label)
+		case enabled && !drained && hot && acc.Enabled && acc.State != "reauth_required" && hasOtherReady(accounts, acc):
 			set, err := a.drain.setAuto(acc.credentialID, acc.groupID, now)
 			if err != nil {
 				logrus.Warnf("nyra plugin: auto drain %s: %v", acc.Label, err)
-				continue
 			}
 			if set {
 				acc.Draining = true

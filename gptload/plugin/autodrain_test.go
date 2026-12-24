@@ -106,6 +106,7 @@ func TestAutoDrainDrainsHotAccountWithAnotherServing(t *testing.T) {
 	f := newPatchFixture(t)
 	now := time.Now()
 	f.hot(t, f.account, now)
+	f.cool(t, f.others[0].credentialID, now)
 	f.api.autoDrain(t.Context(), now)
 	entry, ok := f.api.drain.get(f.account)
 	if !ok || !entry.Auto || entry.GroupID != f.group {
@@ -132,10 +133,13 @@ func TestAutoDrainKeepsLastServingAccount(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newPatchFixtureGroups(t, c.sizes...)
+			now := time.Now()
+			for _, other := range f.others {
+				f.cool(t, other.credentialID, now)
+			}
 			if c.before != nil {
 				c.before(t, f)
 			}
-			now := time.Now()
 			f.hot(t, f.account, now)
 			f.api.autoDrain(t.Context(), now)
 			if f.api.drain.has(f.account) {
@@ -165,6 +169,7 @@ func TestAutoDrainSkipsDisabledAndReauthRequired(t *testing.T) {
 		}
 		now := time.Now()
 		f.hot(t, f.account, now)
+		f.cool(t, f.others[0].credentialID, now)
 		f.api.autoDrain(t.Context(), now)
 		if f.api.drain.has(f.account) {
 			t.Fatal("a disabled account must not be drained")
@@ -188,6 +193,7 @@ func TestAutoDrainSkipsDisabledAndReauthRequired(t *testing.T) {
 		}
 		now := time.Now()
 		f.hot(t, f.account, now)
+		f.cool(t, f.others[0].credentialID, now)
 		f.api.autoDrain(t.Context(), now)
 		if f.api.drain.has(f.account) {
 			t.Fatal("a reauth_required account must not be drained")
@@ -202,6 +208,7 @@ func TestAutoDrainDoesNotTurnManualDrainIntoAuto(t *testing.T) {
 	}
 	now := time.Now()
 	f.hot(t, f.account, now)
+	f.cool(t, f.others[0].credentialID, now)
 	f.api.autoDrain(t.Context(), now)
 	if entry, ok := f.api.drain.get(f.account); !ok || entry.Auto {
 		t.Fatalf("manual drain must stay manual: %+v ok=%v", entry, ok)
@@ -212,6 +219,7 @@ func TestAutoDrainReleasesAutoEntryAfterReset(t *testing.T) {
 	f := newPatchFixture(t)
 	now := time.Now()
 	f.hot(t, f.account, now)
+	f.cool(t, f.others[0].credentialID, now)
 	f.api.autoDrain(t.Context(), now)
 	if !f.api.drain.has(f.account) {
 		t.Fatal("fixture: account must be drained first")
@@ -230,7 +238,11 @@ func TestAutoDrainReleasesAutoEntryWhenUsageDrops(t *testing.T) {
 	f := newPatchFixture(t)
 	now := time.Now()
 	f.hot(t, f.account, now)
+	f.cool(t, f.others[0].credentialID, now)
 	f.api.autoDrain(t.Context(), now)
+	if !f.api.drain.has(f.account) {
+		t.Fatal("fixture: account must be drained first")
+	}
 	f.cool(t, f.account, now)
 	f.api.autoDrain(t.Context(), now)
 	if f.api.drain.has(f.account) {
@@ -256,9 +268,10 @@ func TestAutoDrainOffDrainsNothingAndReleasesAutoEntries(t *testing.T) {
 	for _, value := range []string{"off", " off "} {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv(autoDrainEnv, "")
-			f := newPatchFixtureGroups(t, 3)
+			f := newPatchFixtureGroups(t, 4)
 			now := time.Now()
 			f.hot(t, f.account, now)
+			f.cool(t, f.others[2].credentialID, now)
 			f.api.autoDrain(t.Context(), now)
 			if !f.api.drain.has(f.account) {
 				t.Fatal("fixture: account must be auto drained while enabled")
@@ -291,6 +304,7 @@ func TestAutoDrainStuckListingTimesOutAndFreesPatch(t *testing.T) {
 	// A working listing would drain the hot account and release the cool auto entry.
 	hot, stale := f.account, f.others[0].credentialID
 	f.hot(t, hot, now)
+	f.cool(t, f.others[1].credentialID, now)
 	if _, err := f.api.drain.setAuto(stale, f.group, now); err != nil {
 		t.Fatal(err)
 	}
@@ -376,6 +390,7 @@ func TestSweepDrainingKeepsIdleAutoEntryThroughService(t *testing.T) {
 	f := newPatchFixture(t)
 	now := time.Now()
 	f.setQuota(t, f.account, 0.95, now.Add(24*time.Hour))
+	f.cool(t, f.others[0].credentialID, now)
 	f.api.sweepDraining(now.Add(2 * time.Hour))
 	f.api.sweepDraining(now.Add(2*time.Hour + 30*time.Minute))
 	entry, ok := f.api.drain.get(f.account)
@@ -454,5 +469,117 @@ func TestDrainSetAutoDoesNotOverwriteExistingEntry(t *testing.T) {
 	}
 	if e, _ := d.get(1); e.Auto {
 		t.Fatal("manual entry turned auto")
+	}
+}
+
+func TestAutoDrainNeedsAReadyPeer(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		peer func(t *testing.T, f *patchFixture, now time.Time)
+	}{
+		{"peer at 100%", func(t *testing.T, f *patchFixture, now time.Time) {
+			f.setQuota(t, f.others[0].credentialID, 1, now.Add(time.Hour))
+		}},
+		{"peer without observation", func(*testing.T, *patchFixture, time.Time) {}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(autoDrainEnv, "")
+			f := newPatchFixture(t)
+			now := time.Now()
+			f.hot(t, f.account, now)
+			c.peer(t, f, now)
+			f.api.autoDrain(t.Context(), now)
+			if f.api.drain.has(f.account) {
+				t.Fatal("the account at 95% must not drain without a ready peer")
+			}
+		})
+	}
+}
+
+func TestAutoDrainReleasesWhenPeerStopsBeingReady(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		lose func(t *testing.T, f *patchFixture, now time.Time)
+	}{
+		{"peer reaches 100%", func(t *testing.T, f *patchFixture, now time.Time) {
+			f.setQuota(t, f.others[0].credentialID, 1, now.Add(time.Hour))
+		}},
+		{"peer disabled by PATCH", func(t *testing.T, f *patchFixture, _ time.Time) {
+			if code, _ := f.patchID(t, f.others[0].ID, `{"enabled":false}`); code != 200 {
+				t.Fatalf("disable peer -> %d", code)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(autoDrainEnv, "")
+			f := newPatchFixture(t)
+			now := time.Now()
+			f.hot(t, f.account, now)
+			f.cool(t, f.others[0].credentialID, now)
+			f.api.autoDrain(t.Context(), now)
+			if !f.api.drain.has(f.account) {
+				t.Fatal("fixture: account must be drained first")
+			}
+			c.lose(t, f, now)
+			f.api.autoDrain(t.Context(), now)
+			if f.api.drain.has(f.account) {
+				t.Fatal("the auto drain must end once no peer is ready")
+			}
+		})
+	}
+}
+
+func TestAutoDrainFailedSaveStillDrainsOnlyOne(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixture(t)
+	now := time.Now()
+	f.hot(t, f.account, now)
+	f.hot(t, f.others[0].credentialID, now)
+	f.api.drain.path = filepath.Join(t.TempDir(), "missing", drainingFile)
+	f.api.autoDrain(t.Context(), now)
+	if f.api.drain.has(f.account) == f.api.drain.has(f.others[0].credentialID) {
+		t.Fatalf("exactly one of two hot accounts may drain: first=%v second=%v",
+			f.api.drain.has(f.account), f.api.drain.has(f.others[0].credentialID))
+	}
+}
+
+func TestSweepRewritesFileAfterFailedClear(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixture(t)
+	now := time.Now()
+	good := f.api.drain.path
+	f.hot(t, f.account, now)
+	f.cool(t, f.others[0].credentialID, now)
+	f.api.autoDrain(t.Context(), now)
+	f.cool(t, f.account, now)
+	f.api.drain.path = filepath.Join(t.TempDir(), "missing", drainingFile)
+	f.api.autoDrain(t.Context(), now)
+	persisted := func() bool {
+		var d drainSet
+		d.load(good)
+		return d.has(f.account)
+	}
+	if f.api.drain.has(f.account) || !persisted() {
+		t.Fatalf("fixture: want the entry cleared in memory only: memory=%v file=%v", f.api.drain.has(f.account), persisted())
+	}
+	f.api.drain.path = good
+	f.api.sweepDraining(now)
+	if persisted() {
+		t.Fatal("the next sweep must write the cleared entry to the file")
+	}
+}
+
+func TestSweepKeepsManualDrainWithoutReadyPeer(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixture(t)
+	now := time.Now()
+	if code, _ := f.patch(t, `{"draining":true}`); code != 200 {
+		t.Fatalf("manual drain -> %d", code)
+	}
+	f.hot(t, f.account, now)
+	f.setQuota(t, f.others[0].credentialID, 1, now.Add(time.Hour))
+	f.api.sweepDraining(now)
+	if entry, ok := f.api.drain.get(f.account); !ok || entry.Auto {
+		t.Fatalf("manual drain must survive the sweep: %+v ok=%v", entry, ok)
 	}
 }

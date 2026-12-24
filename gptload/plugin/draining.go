@@ -156,8 +156,9 @@ func (d *drainSet) sweep(now time.Time, ttl time.Duration, disable func(groupID,
 	}
 }
 
+// saveLocked leaves dirty set when it fails, so the next sweep writes again.
 func (d *drainSet) saveLocked() error {
-	d.dirty = false
+	d.dirty = d.path != ""
 	if d.path == "" {
 		return nil
 	}
@@ -178,8 +179,10 @@ func (d *drainSet) saveLocked() error {
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())
+		return err
 	}
-	return err
+	d.dirty = false
+	return nil
 }
 
 func dataPath() string {
