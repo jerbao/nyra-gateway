@@ -154,6 +154,10 @@ func markerBody(ttls ...string) []byte {
 	return []byte(`{"system":[` + strings.Join(blocks, ",") + `]}`)
 }
 
+func repeatTTL(ttl string, n int) []string {
+	return strings.Fields(strings.Repeat(ttl+" ", n))
+}
+
 func TestCacheTTLRewritesUpToMaxMarkers(t *testing.T) {
 	cases := []struct {
 		name string
@@ -161,6 +165,9 @@ func TestCacheTTLRewritesUpToMaxMarkers(t *testing.T) {
 	}{
 		{"four to rewrite", markerBody("5m", "5m", "5m", "5m")},
 		{"five markers, one already 1h", markerBody("1h", "5m", "5m", "5m", "5m")},
+		{"five to rewrite", markerBody(repeatTTL("5m", 5)...)},
+		{"32 to rewrite", markerBody(repeatTTL("5m", 32)...)},
+		{"33 markers, one already 1h", markerBody(append(repeatTTL("5m", 32), "1h")...)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -174,7 +181,7 @@ func TestCacheTTLRewritesUpToMaxMarkers(t *testing.T) {
 }
 
 func TestCacheTTLOverMaxMarkersUntouched(t *testing.T) {
-	in := markerBody("5m", "5m", "5m", "5m", "5m")
+	in := markerBody(repeatTTL("5m", 33)...)
 	orig := append([]byte(nil), in...)
 	out, changed := (&plugin{}).RewriteRequestBody(protocol.Anthropic, subGroup(), in)
 	if changed || !bytes.Equal(out, orig) || !bytes.Equal(in, orig) {
