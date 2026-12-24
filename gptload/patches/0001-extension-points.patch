@@ -13,7 +13,7 @@ index 4e3d582..be2e462 100644
 @@ -273,6 +274,9 @@ func BuildContainer(configure ...func(*dig.Container) error) (*dig.Container, er
  	) *gateway.Handler {
  		handler.ConfigureCodexLive(adapter, cfg.CodexLive)
- 		handler.ConfigureRequestBodyLimit(memory)
+ 		handler.ConfigureRequestBodyLimit(memory, cfg.Server.RequestBodyLimitBytes)
 +		handler.ConfigureModelListHook(extension.ModelList)
 +		handler.ConfigureRequestBodyHook(extension.RewriteRequestBody)
 +		handler.ConfigureDrainingHook(extension.FilterDraining)

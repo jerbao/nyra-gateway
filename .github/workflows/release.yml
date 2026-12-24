@@ -223,7 +223,9 @@ jobs:
         if: steps.exists.outputs.published == 'false'
         run: |
           set -euo pipefail
+          # the cluster BuildKit keeps layers between runs and would reuse an old apk upgrade
           docker buildx build --builder ci --platform linux/amd64 --push -f gptload/Dockerfile \
+            --no-cache-filter runtime,smoke \
             --metadata-file "$RUNNER_TEMP/meta.json" \
             --build-arg "GPTLOAD_TAG=${{ steps.tags.outputs.tag }}" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \

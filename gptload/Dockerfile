@@ -1,5 +1,5 @@
-ARG GPTLOAD_TAG=v2.0.0-rc.69
-ARG GO_IMAGE=golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+ARG GPTLOAD_TAG=v2.0.0-rc.72
+ARG GO_IMAGE=golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868
 ARG NODE_IMAGE=node:24.18.0-alpine3.24@sha256:a0b9bf06e4e6193cf7a0f58816cc935ff8c2a908f81e6f1a95432d679c54fbfd
 ARG RUNTIME_IMAGE=alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
@@ -35,7 +35,9 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -p 8 \
 
 FROM ${RUNTIME_IMAGE} AS runtime
 WORKDIR /app
-RUN apk add --no-cache ca-certificates tzdata \
+# upgrade instead of pinned versions: Alpine drops old revisions, which would break the scheduled build
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates tzdata \
     && addgroup -S -g 10001 gpt-load \
     && adduser -S -D -H -u 10001 -G gpt-load gpt-load \
     && mkdir -p /app/data \
