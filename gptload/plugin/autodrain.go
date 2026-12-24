@@ -12,6 +12,8 @@ import (
 const (
 	autoDrainEnv     = "GPTLOAD_PLUGIN_NYRA_AUTO_DRAIN"
 	autoDrainPercent = 90.0
+
+	autoDrainListTimeout = 10 * time.Second
 )
 
 // quotaHot reports whether an account-scope window is at or above the threshold and has not reset yet.
@@ -35,6 +37,9 @@ func (a *api) autoDrain(ctx context.Context, now time.Time) {
 	enabled := strings.TrimSpace(os.Getenv(autoDrainEnv)) != "off"
 	a.patchMu.Lock()
 	defer a.patchMu.Unlock()
+	// A stuck listing would keep patchMu and block every account PATCH.
+	ctx, cancel := context.WithTimeout(ctx, autoDrainListTimeout)
+	defer cancel()
 	accounts, err := a.list(ctx)
 	if err != nil {
 		logrus.Warnf("nyra plugin: auto drain list: %v", err)
