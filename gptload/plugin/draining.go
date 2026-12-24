@@ -243,4 +243,10 @@ func (a *api) runSweeper() {
 
 func (p *plugin) Draining(credentialID uint) bool { return p.drain.has(credentialID) }
 
+// LastResort lets an auto drain, which only saves quota, still serve when nothing else can.
+func (p *plugin) LastResort(credentialID uint) bool {
+	entry, ok := p.drain.get(credentialID)
+	return ok && entry.Auto
+}
+
 func (p *plugin) NoteAffinityHit(credentialID uint) { p.drain.hit(credentialID, time.Now()) }
