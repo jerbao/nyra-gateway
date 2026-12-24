@@ -2,8 +2,11 @@ package nyra
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -278,6 +281,71 @@ func TestAutoDrainOffDrainsNothingAndReleasesAutoEntries(t *testing.T) {
 				t.Fatalf("off must not touch a manual drain: %+v ok=%v", entry, ok)
 			}
 		})
+	}
+}
+
+func TestAutoDrainStuckListingTimesOutAndFreesPatch(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixtureGroups(t, 3)
+	now := time.Now()
+	// A working listing would drain the hot account and release the cool auto entry.
+	hot, stale := f.account, f.others[0].credentialID
+	f.hot(t, hot, now)
+	if _, err := f.api.drain.setAuto(stale, f.group, now); err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := f.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The pool has a single connection: holding it stalls every query of the listing.
+	conn, err := sqlDB.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.api.autoDrain(t.Context(), now)
+	}()
+	select {
+	case <-done:
+	case <-time.After(autoDrainListTimeout + 5*time.Second):
+		_ = conn.Close()
+		<-done
+		t.Fatalf("autoDrain still stuck %v after start, limit is %v", time.Since(start), autoDrainListTimeout)
+	}
+	if elapsed := time.Since(start); elapsed < autoDrainListTimeout {
+		t.Fatalf("autoDrain returned after %v, before the %v limit: the listing was not stuck", elapsed, autoDrainListTimeout)
+	}
+	if f.api.drain.has(hot) || !f.api.drain.has(stale) {
+		t.Fatalf("a failed listing must not change the drain set: hot=%v stale=%v", f.api.drain.has(hot), f.api.drain.has(stale))
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	patched := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		f.engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPatch, "/accounts/"+f.id, strings.NewReader(`{"name":"after"}`)))
+		patched <- rec.Code
+	}()
+	select {
+	case code := <-patched:
+		if code != http.StatusOK {
+			t.Fatalf("PATCH after the timeout -> %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PATCH blocked: autoDrain kept patchMu")
+	}
+
+	f.api.autoDrain(t.Context(), now)
+	if !f.api.drain.has(hot) || f.api.drain.has(stale) {
+		t.Fatalf("control: with the database free the sweep must drain and release: hot=%v stale=%v", f.api.drain.has(hot), f.api.drain.has(stale))
 	}
 }
 
