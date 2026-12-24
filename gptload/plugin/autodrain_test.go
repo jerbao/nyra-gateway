@@ -732,6 +732,66 @@ func TestAutoDrainFailedListingPrunesNothing(t *testing.T) {
 	}
 }
 
+func (f *patchFixture) groupEnabled(t *testing.T, on bool) {
+	t.Helper()
+	var request control.GroupSettingsUpdateRequest
+	request.Enabled.Set, request.Enabled.Value = true, on
+	if _, err := f.api.deps.Service.UpdateGroupSettings(t.Context(), f.group, request); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSweepDropsAutoEntryOfDisabledGroupAndDrainsAgainWhenEnabled(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixture(t)
+	now := time.Now()
+	f.hot(t, f.account, now)
+	f.cool(t, f.others[0].credentialID, now)
+	f.api.sweepDraining(now)
+	if _, ok := f.persistedDrain(f.account); !ok {
+		t.Fatal("fixture: auto drain must be in the file")
+	}
+	f.groupEnabled(t, false)
+	f.api.sweepDraining(now)
+	if f.api.drain.has(f.account) {
+		t.Fatal("the auto entry of a disabled group must leave memory")
+	}
+	if entry, ok := f.persistedDrain(f.account); ok {
+		t.Fatalf("the auto entry of a disabled group must leave the file: %+v", entry)
+	}
+	f.groupEnabled(t, true)
+	f.api.sweepDraining(now)
+	if entry, ok := f.persistedDrain(f.account); !ok || !entry.Auto {
+		t.Fatalf("the sweep must drain again once the group is back: %+v ok=%v", entry, ok)
+	}
+}
+
+func TestSweepRewritesFileAfterFailedPrune(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixtureGroups(t, 3)
+	now := time.Now()
+	good := f.api.drain.path
+	f.hot(t, f.account, now)
+	f.cool(t, f.others[0].credentialID, now)
+	f.api.sweepDraining(now)
+	f.deleteAccount(t)
+	f.api.drain.path = filepath.Join(t.TempDir(), "missing", drainingFile)
+	f.api.sweepDraining(now)
+	persisted := func() bool {
+		var d drainSet
+		d.load(good)
+		return d.has(f.account)
+	}
+	if f.api.drain.has(f.account) || !persisted() {
+		t.Fatalf("fixture: want the entry pruned in memory only: memory=%v file=%v", f.api.drain.has(f.account), persisted())
+	}
+	f.api.drain.path = good
+	f.api.sweepDraining(now)
+	if persisted() {
+		t.Fatal("the next sweep must write the pruned entry to the file")
+	}
+}
+
 func TestSweepKeepsManualDrainWithoutReadyPeer(t *testing.T) {
 	t.Setenv(autoDrainEnv, "")
 	f := newPatchFixture(t)
