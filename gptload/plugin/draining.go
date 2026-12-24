@@ -54,12 +54,7 @@ func (d *drainSet) load(path string) {
 }
 
 func (d *drainSet) has(id uint) bool {
-	if d == nil {
-		return false
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	_, ok := d.entries[id]
+	_, ok := d.get(id)
 	return ok
 }
 
@@ -84,6 +79,9 @@ func (d *drainSet) set(id, groupID uint, now time.Time) error {
 }
 
 func (d *drainSet) get(id uint) (drainEntry, bool) {
+	if d == nil {
+		return drainEntry{}, false
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	entry, ok := d.entries[id]

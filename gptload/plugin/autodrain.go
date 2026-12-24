@@ -31,11 +31,27 @@ func quotaHot(acc account, now time.Time) bool {
 	return false
 }
 
+// quotaLeft reports whether every exhausted account-scope window has already reset: without traffic the
+// observation, and so the limited state, outlives the reset.
+func quotaLeft(acc account, now time.Time) bool {
+	for _, w := range acc.Windows {
+		if w.Scope != "account" || w.UsedPercent == nil || *w.UsedPercent < 100 {
+			continue
+		}
+		reset, err := time.Parse(time.RFC3339, w.ResetsAt)
+		if err != nil || reset.After(now) {
+			return false
+		}
+	}
+	return true
+}
+
 // hasOtherReady is stricter than hasOtherServing: the other account must also have quota left and no cooldown.
-func hasOtherReady(accounts []account, target *account) bool {
+func hasOtherReady(accounts []account, target *account, now time.Time) bool {
 	for _, other := range accounts {
 		// State is from the start of the sweep; Draining also covers a drain made in this sweep.
-		if other.ID != target.ID && other.groupID == target.groupID && !other.Draining && other.State == "ready" && other.selectable {
+		if other.ID != target.ID && other.groupID == target.groupID && !other.Draining &&
+			(other.State == "ready" || other.State == "limited") && other.selectable && quotaLeft(other, now) {
 			return true
 		}
 	}
@@ -68,13 +84,13 @@ func (a *api) autoDrain(ctx context.Context, now time.Time) {
 		hot := quotaHot(*acc, now)
 		entry, drained := a.drain.get(acc.credentialID)
 		switch {
-		case drained && entry.Auto && (!hot || !enabled || !hasOtherReady(accounts, acc)):
+		case drained && entry.Auto && (!hot || !enabled || !hasOtherReady(accounts, acc, now)):
 			if err := a.drain.clear(acc.credentialID); err != nil {
 				logrus.Warnf("nyra plugin: auto undrain %s: %v", acc.Label, err)
 			}
 			acc.Draining = false
 			logrus.Infof("nyra plugin: auto drain of %s ended, it takes new chats again", acc.Label)
-		case enabled && !drained && hot && acc.Enabled && acc.State != "reauth_required" && hasOtherReady(accounts, acc):
+		case enabled && !drained && hot && acc.Enabled && acc.State != "reauth_required" && hasOtherReady(accounts, acc, now):
 			set, err := a.drain.setAuto(acc.credentialID, acc.groupID, now)
 			if err != nil {
 				logrus.Warnf("nyra plugin: auto drain %s: %v", acc.Label, err)
