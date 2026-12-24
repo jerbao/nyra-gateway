@@ -111,11 +111,11 @@ func TestDrainClearUnknownAndPluginMethods(t *testing.T) {
 	}
 	p := &plugin{}
 	p.NoteAffinityHit(1)
-	if p.Draining(1) || len(p.drain.entries) != 0 {
+	if draining, _ := p.Draining(1); draining || len(p.drain.entries) != 0 {
 		t.Fatal("hit on a non-draining credential must not create an entry")
 	}
 	_ = p.drain.set(1, 1, time.Unix(1, 0))
-	if !p.Draining(1) {
+	if draining, _ := p.Draining(1); !draining {
 		t.Fatal("Draining() does not reflect the set")
 	}
 }

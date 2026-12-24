@@ -23,6 +23,8 @@ const (
 type drainEntry struct {
 	GroupID uint      `json:"group_id"`
 	LastHit time.Time `json:"last_hit"`
+	// Auto marks a drain set by the quota sweep: it ends when the quota resets, never by disabling the credential.
+	Auto bool `json:"auto,omitzero"`
 }
 
 // drainSet is the credentials that take no new chats; the zero value is usable and memory-only.
@@ -52,12 +54,7 @@ func (d *drainSet) load(path string) {
 }
 
 func (d *drainSet) has(id uint) bool {
-	if d == nil {
-		return false
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	_, ok := d.entries[id]
+	_, ok := d.get(id)
 	return ok
 }
 
@@ -81,6 +78,30 @@ func (d *drainSet) set(id, groupID uint, now time.Time) error {
 	return d.saveLocked()
 }
 
+func (d *drainSet) get(id uint) (drainEntry, bool) {
+	if d == nil {
+		return drainEntry{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	entry, ok := d.entries[id]
+	return entry, ok
+}
+
+// setAuto drains id for the quota sweep unless it already drains; a manual drain is never turned into an auto one.
+func (d *drainSet) setAuto(id, groupID uint, now time.Time) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.entries == nil {
+		d.entries = map[uint]drainEntry{}
+	}
+	if _, ok := d.entries[id]; ok {
+		return false, nil
+	}
+	d.entries[id] = drainEntry{GroupID: groupID, LastHit: now, Auto: true}
+	return true, d.saveLocked()
+}
+
 func (d *drainSet) clear(id uint) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -91,12 +112,29 @@ func (d *drainSet) clear(id uint) error {
 	return d.saveLocked()
 }
 
-// sweep disables every entry idle for longer than ttl and forgets it; a failed disable is retried next sweep.
+// pruneAuto forgets the auto entries of credentials that no longer exist.
+func (d *drainSet) pruneAuto(listed map[uint]bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	pruned := false
+	for id, entry := range d.entries {
+		if entry.Auto && !listed[id] {
+			delete(d.entries, id)
+			pruned = true
+		}
+	}
+	if !pruned {
+		return nil
+	}
+	return d.saveLocked()
+}
+
+// sweep disables every manual entry idle for longer than ttl and forgets it; a failed disable is retried next sweep.
 func (d *drainSet) sweep(now time.Time, ttl time.Duration, disable func(groupID, credentialID uint) error) {
 	d.mu.Lock()
 	expired := map[uint]drainEntry{}
 	for id, entry := range d.entries {
-		if now.Sub(entry.LastHit) > ttl {
+		if !entry.Auto && now.Sub(entry.LastHit) > ttl {
 			expired[id] = entry
 		}
 	}
@@ -133,8 +171,9 @@ func (d *drainSet) sweep(now time.Time, ttl time.Duration, disable func(groupID,
 	}
 }
 
+// saveLocked leaves dirty set when it fails, so the next sweep writes again.
 func (d *drainSet) saveLocked() error {
-	d.dirty = false
+	d.dirty = d.path != ""
 	if d.path == "" {
 		return nil
 	}
@@ -155,8 +194,10 @@ func (d *drainSet) saveLocked() error {
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())
+		return err
 	}
-	return err
+	d.dirty = false
+	return nil
 }
 
 func dataPath() string {
@@ -179,6 +220,7 @@ func (a *api) sweepDraining(now time.Time) {
 	if snapshot := a.deps.Manager.Current(); snapshot != nil && snapshot.Settings.AffinityTTL > 0 {
 		ttl = snapshot.Settings.AffinityTTL
 	}
+	a.autoDrain(context.Background(), now)
 	a.drain.sweep(now, ttl, func(groupID, credentialID uint) error {
 		return a.disableCredential(context.Background(), groupID, credentialID)
 	})
@@ -197,6 +239,10 @@ func (a *api) runSweeper() {
 	}
 }
 
-func (p *plugin) Draining(credentialID uint) bool { return p.drain.has(credentialID) }
+// Draining makes an auto drain, which only saves quota, a last resort.
+func (p *plugin) Draining(credentialID uint) (draining, lastResort bool) {
+	entry, ok := p.drain.get(credentialID)
+	return ok, ok && entry.Auto
+}
 
 func (p *plugin) NoteAffinityHit(credentialID uint) { p.drain.hit(credentialID, time.Now()) }

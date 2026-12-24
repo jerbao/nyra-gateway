@@ -1,5 +1,5 @@
 diff --git a/internal/container/container.go b/internal/container/container.go
-index 4e3d582..be2e462 100644
+index c1a9cd9..167bc19 100644
 --- a/internal/container/container.go
 +++ b/internal/container/container.go
 @@ -20,6 +20,7 @@ import (
@@ -10,7 +10,7 @@ index 4e3d582..be2e462 100644
  	"gpt-load/internal/gateway"
  	"gpt-load/internal/health"
  	"gpt-load/internal/httplifecycle"
-@@ -273,6 +274,9 @@ func BuildContainer(configure ...func(*dig.Container) error) (*dig.Container, er
+@@ -275,6 +276,9 @@ func BuildContainer(configure ...func(*dig.Container) error) (*dig.Container, er
  	) *gateway.Handler {
  		handler.ConfigureCodexLive(adapter, cfg.CodexLive)
  		handler.ConfigureRequestBodyLimit(memory, cfg.Server.RequestBodyLimitBytes)
@@ -20,7 +20,7 @@ index 4e3d582..be2e462 100644
  		return handler
  	}); err != nil {
  		return nil, err
-@@ -375,13 +379,23 @@ func newHTTPRegistry(
+@@ -377,13 +381,23 @@ func newHTTPRegistry(
  	gatewayHandler *gateway.Handler,
  	controlServer *control.Server,
  	webUIServer *webui.Server,
@@ -47,12 +47,93 @@ index 4e3d582..be2e462 100644
  }
  
  type priceRuntimeProvider struct {
+diff --git a/internal/extension/draining_test.go b/internal/extension/draining_test.go
+new file mode 100644
+index 0000000..17243cd
+--- /dev/null
++++ b/internal/extension/draining_test.go
+@@ -0,0 +1,75 @@
++package extension
++
++import (
++	"maps"
++	"slices"
++	"testing"
++
++	"gpt-load/internal/platform/httproute"
++	"gpt-load/internal/protocol"
++	"gpt-load/internal/state"
++)
++
++type drainStub struct {
++	draining func(uint) (bool, bool)
++	calls    map[uint]int
++	hits     []uint
++}
++
++func (*drainStub) Name() string                                      { return "drain-stub" }
++func (*drainStub) Setup(Deps) []httproute.Module                     { return nil }
++func (*drainStub) ModelList(_ protocol.Protocol, body []byte) []byte { return body }
++func (d *drainStub) Draining(id uint) (bool, bool) {
++	d.calls[id]++
++	return d.draining(id)
++}
++func (d *drainStub) NoteAffinityHit(id uint) { d.hits = append(d.hits, id) }
++
++func TestFilterDrainingLastResorts(t *testing.T) {
++	// 1 drains as a last resort, 2 drains, 3 does not drain.
++	mixed := func(id uint) (bool, bool) { return id != 3, id == 1 }
++	for _, test := range []struct {
++		name            string
++		draining        func(uint) (bool, bool)
++		preferred       uint
++		wantLastResorts []uint
++		wantAllowed     []uint
++		wantHits        []uint
++	}{
++		{"last resort keeps id and ref", mixed, 0, []uint{1}, []uint{1, 3}, nil},
++		{"drain without last resort", func(id uint) (bool, bool) { return id != 3, false }, 0, nil, []uint{3}, nil},
++		{"preferred last resort is a hit instead", mixed, 1, nil, []uint{1, 3}, []uint{1}},
++		{"panic counts as not draining", func(id uint) (bool, bool) {
++			if id == 1 {
++				panic("boom")
++			}
++			return id == 2, false
++		}, 0, nil, []uint{1, 3}, nil},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			plugin := &drainStub{draining: test.draining, calls: map[uint]int{}}
++			previous := plugins
++			plugins = []Plugin{plugin}
++			t.Cleanup(func() { plugins = previous })
++			ids := map[uint]struct{}{1: {}, 2: {}, 3: {}}
++			refs := map[uint]state.CredentialRef{1: {ID: 1}, 2: {ID: 2}, 3: {ID: 3}}
++			lastResorts := FilterDraining(ids, refs, test.preferred)
++			if got := slices.Sorted(maps.Keys(lastResorts)); !slices.Equal(got, test.wantLastResorts) {
++				t.Fatalf("last resorts = %v, want %v", got, test.wantLastResorts)
++			}
++			if got := slices.Sorted(maps.Keys(ids)); !slices.Equal(got, test.wantAllowed) {
++				t.Fatalf("ids = %v, want %v", got, test.wantAllowed)
++			}
++			if got := slices.Sorted(maps.Keys(refs)); !slices.Equal(got, test.wantAllowed) {
++				t.Fatalf("refs = %v, want %v", got, test.wantAllowed)
++			}
++			if !slices.Equal(plugin.hits, test.wantHits) {
++				t.Fatalf("hits = %v, want %v", plugin.hits, test.wantHits)
++			}
++			// Two reads of one credential could straddle a sweep that releases the drain.
++			if want := map[uint]int{1: 1, 2: 1, 3: 1}; !maps.Equal(plugin.calls, want) {
++				t.Fatalf("Draining calls per credential = %v, want %v", plugin.calls, want)
++			}
++		})
++	}
++}
 diff --git a/internal/extension/extension.go b/internal/extension/extension.go
 new file mode 100644
-index 0000000..df6b418
+index 0000000..55fe9b4
 --- /dev/null
 +++ b/internal/extension/extension.go
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,171 @@
 +// Package extension is the compile-time hook for out-of-tree plugins.
 +package extension
 +
@@ -139,39 +220,48 @@ index 0000000..df6b418
 +	return plugin.ModelList(value, body)
 +}
 +
-+// Drainer is an optional Plugin interface: a draining credential takes no new chats.
++// Drainer is an optional Plugin interface: a draining credential takes no new chats, except
++// a last resort, which still takes one when no other credential can.
 +type Drainer interface {
-+	Draining(credentialID uint) bool
++	Draining(credentialID uint) (draining, lastResort bool)
 +	NoteAffinityHit(credentialID uint)
 +}
 +
 +// FilterDraining drops draining credentials from the allowed sets, except the one the
-+// request affinity already resolved to, which is counted as an affinity hit.
-+func FilterDraining(ids map[uint]struct{}, refs map[uint]state.CredentialRef, preferred uint) {
++// request affinity already resolved to, which is counted as an affinity hit, and the
++// last resorts, which it returns.
++func FilterDraining(ids map[uint]struct{}, refs map[uint]state.CredentialRef, preferred uint) map[uint]struct{} {
++	lastResorts := make(map[uint]struct{})
 +	for _, plugin := range registered() {
 +		drainer, ok := plugin.(Drainer)
 +		if !ok {
 +			continue
 +		}
 +		for id := range ids {
-+			if !isDraining(plugin, drainer, id) {
++			draining, lastResort := isDraining(plugin, drainer, id)
++			if !draining {
 +				continue
 +			}
 +			if id == preferred {
 +				noteAffinityHit(plugin, drainer, id)
 +				continue
 +			}
++			if lastResort {
++				lastResorts[id] = struct{}{}
++				continue
++			}
 +			delete(ids, id)
 +			delete(refs, id)
 +		}
 +	}
++	return lastResorts
 +}
 +
-+func isDraining(plugin Plugin, drainer Drainer, id uint) (result bool) {
++func isDraining(plugin Plugin, drainer Drainer, id uint) (draining, lastResort bool) {
 +	defer func() {
 +		if recovered := recover(); recovered != nil {
 +			logrus.WithField("plugin", plugin.Name()).Errorf("plugin draining check panicked: %v", recovered)
-+			result = false
++			draining, lastResort = false, false
 +		}
 +	}()
 +	return drainer.Draining(id)
@@ -217,10 +307,10 @@ index 0000000..df6b418
 +}
 diff --git a/internal/gateway/draining_test.go b/internal/gateway/draining_test.go
 new file mode 100644
-index 0000000..ba24a51
+index 0000000..7ca8ce7
 --- /dev/null
 +++ b/internal/gateway/draining_test.go
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,339 @@
 +package gateway
 +
 +import (
@@ -231,27 +321,30 @@ index 0000000..ba24a51
 +	"strings"
 +	"sync"
 +	"testing"
++	"time"
 +
 +	"gpt-load/internal/channel"
 +	"gpt-load/internal/execution"
 +	"gpt-load/internal/extension"
 +	"gpt-load/internal/platform/httproute"
 +	"gpt-load/internal/protocol"
++	"gpt-load/internal/state"
 +)
 +
 +type fakeDrainer struct {
 +	mu       sync.Mutex
 +	draining map[uint]bool
++	auto     map[uint]bool
 +	hits     []uint
 +}
 +
 +func (*fakeDrainer) Name() string                                      { return "fake-drainer" }
 +func (*fakeDrainer) Setup(extension.Deps) []httproute.Module           { return nil }
 +func (*fakeDrainer) ModelList(_ protocol.Protocol, body []byte) []byte { return body }
-+func (f *fakeDrainer) Draining(id uint) bool {
++func (f *fakeDrainer) Draining(id uint) (bool, bool) {
 +	f.mu.Lock()
 +	defer f.mu.Unlock()
-+	return f.draining[id]
++	return f.draining[id], f.auto[id]
 +}
 +func (f *fakeDrainer) NoteAffinityHit(id uint) {
 +	f.mu.Lock()
@@ -262,6 +355,12 @@ index 0000000..ba24a51
 +	f.mu.Lock()
 +	defer f.mu.Unlock()
 +	f.draining[id] = on
++	f.auto[id] = false
++}
++func (f *fakeDrainer) setAutoDraining(id uint) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.draining[id], f.auto[id] = true, true
 +}
 +func (f *fakeDrainer) hitList() []uint {
 +	f.mu.Lock()
@@ -273,7 +372,7 @@ index 0000000..ba24a51
 +
 +func registerDrainer(t *testing.T) *fakeDrainer {
 +	t.Helper()
-+	drainer := &fakeDrainer{draining: map[uint]bool{}}
++	drainer := &fakeDrainer{draining: map[uint]bool{}, auto: map[uint]bool{}}
 +	extension.Register(drainer)
 +	t.Cleanup(func() { drainer.setDraining(1, false); drainer.setDraining(2, false) })
 +	return drainer
@@ -384,8 +483,175 @@ index 0000000..ba24a51
 +		t.Fatalf("hits = %v, want one hit on credential 1", hits)
 +	}
 +}
++
++// Ways credential 2 can stop serving, with the answer the client gets when nothing else may.
++var unservingSecondCredential = []struct {
++	name   string
++	status int
++	stop   func(*testing.T, *state.CredentialRegistry)
++}{
++	{"account cooldown", http.StatusTooManyRequests, func(t *testing.T, registry *state.CredentialRegistry) {
++		if !registry.SetCooldown(2, time.Now().Add(time.Hour)) {
++			t.Fatal("SetCooldown(2) = false")
++		}
++	}},
++	{"model cooldown", http.StatusTooManyRequests, func(t *testing.T, registry *state.CredentialRegistry) {
++		for _, ref := range registry.CaptureActiveCredentialRefs([]uint{1}) {
++			if ref.ID == 2 {
++				now := time.Now()
++				if ok, _ := registry.SetModelCooldown(ref, "gpt-4o", now.Add(time.Hour), now); ok {
++					return
++				}
++			}
++		}
++		t.Fatal("model cooldown on credential 2 not set")
++	}},
++	{"disabled", http.StatusServiceUnavailable, func(t *testing.T, registry *state.CredentialRegistry) {
++		if err := registry.SetCredentialStatus(2, state.CredentialStatusDisabled); err != nil {
++			t.Fatal(err)
++		}
++	}},
++}
++
++func newLastResortFixture(t *testing.T, results ...UpstreamResult) (*scriptedForwarder, *fakeDrainer, *state.CredentialRegistry, http.Handler) {
++	t.Helper()
++	forwarder := &scriptedForwarder{results: results}
++	handler, _, registry := newHandlerForTest(t, forwarder, "sk-one", "sk-two")
++	handler.ConfigureDrainingHook(extension.FilterDraining)
++	return forwarder, registerDrainer(t), registry, newAffinityTestEngine(t, handler)
++}
++
++func conversationBody(text string) string {
++	return `{"model":"gpt-4o","messages":[{"role":"user","content":"` + text + `"}]}`
++}
++
++func TestAutoDrainingCredentialServesNewChatWhenTheOtherCannot(t *testing.T) {
++	for _, test := range unservingSecondCredential {
++		t.Run(test.name, func(t *testing.T) {
++			forwarder, drainer, registry, engine := newLastResortFixture(t, successfulAffinityResults(2)...)
++			drainer.setAutoDraining(1)
++			test.stop(t, registry)
++			serveAffinityRequest(t, engine, conversationBody("first"))
++			serveAffinityRequest(t, engine, conversationBody("second"))
++			assertAffinityAttemptKeys(t, forwarder.inputs, []string{"sk-one", "sk-one"})
++		})
++	}
++}
++
++func TestAutoDrainingCredentialIsAvoidedWhileTheOtherServes(t *testing.T) {
++	forwarder, drainer, _, engine := newLastResortFixture(t, successfulAffinityResults(6)...)
++	drainer.setAutoDraining(1)
++	for _, text := range []string{"a", "b", "c", "d", "e", "f"} {
++		serveAffinityRequest(t, engine, conversationBody(text))
++	}
++	assertAffinityAttemptKeys(t, forwarder.inputs, []string{"sk-two", "sk-two", "sk-two", "sk-two", "sk-two", "sk-two"})
++}
++
++func TestRetryFallsBackToAutoDrainingCredential(t *testing.T) {
++	forwarder, drainer, _, engine := newLastResortFixture(t, UpstreamResult{
++		StatusCode:         http.StatusTooManyRequests,
++		Header:             http.Header{"Retry-After": {"30"}},
++		Body:               []byte(`{"error":"rate_limit"}`),
++		ClassificationBody: []byte(`{"error":"rate_limit"}`),
++		RequestWritten:     true,
++	}, successfulAffinityResult())
++	drainer.setAutoDraining(1)
++	serveAffinityRequest(t, engine, drainingBody)
++	assertAffinityAttemptKeys(t, forwarder.inputs, []string{"sk-two", "sk-one"})
++}
++
++func TestManualDrainingCredentialNeverServesNewChat(t *testing.T) {
++	for _, test := range unservingSecondCredential {
++		t.Run(test.name, func(t *testing.T) {
++			forwarder, drainer, registry, engine := newLastResortFixture(t, successfulAffinityResults(1)...)
++			drainer.setDraining(1, true)
++			test.stop(t, registry)
++			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(drainingBody))
++			request.Header.Set("Authorization", "Bearer gl-client")
++			response := httptest.NewRecorder()
++			engine.ServeHTTP(response, request)
++			if response.Code != test.status {
++				t.Fatalf("response = %d %s, want %d", response.Code, response.Body.String(), test.status)
++			}
++			if len(forwarder.inputs) != 0 {
++				t.Fatalf("upstream attempts = %d, want none", len(forwarder.inputs))
++			}
++		})
++	}
++}
++
++func TestAllAutoDrainingCredentialsStillServeNewChat(t *testing.T) {
++	forwarder, drainer, _, engine := newLastResortFixture(t, successfulAffinityResults(1)...)
++	drainer.setAutoDraining(1)
++	drainer.setAutoDraining(2)
++	serveAffinityRequest(t, engine, drainingBody)
++	if len(forwarder.inputs) != 1 {
++		t.Fatalf("upstream attempts = %d, want 1", len(forwarder.inputs))
++	}
++}
++
++func TestWebsocketNewChatUsesAutoDrainingCredentialOnlyAsLastResort(t *testing.T) {
++	type scenario struct {
++		name string
++		want string
++		stop func(*testing.T, *state.CredentialRegistry)
++	}
++	scenarios := []scenario{{"other serves", "second-key", func(*testing.T, *state.CredentialRegistry) {}}}
++	for _, test := range unservingSecondCredential {
++		scenarios = append(scenarios, scenario{test.name, "first-key", test.stop})
++	}
++	for _, test := range scenarios {
++		t.Run(test.name, func(t *testing.T) {
++			h, engine, input := websocketTestHandler(t, "http://127.0.0.1:1", channel.CLIProxyAPI)
++			input.Credentials = append(input.Credentials, testCredentialConfig(2, 1))
++			if _, err := h.manager.Publish(input); err != nil {
++				t.Fatal(err)
++			}
++			registry := h.registry.(*state.CredentialRegistry)
++			if err := registry.ReplaceCredentials([]state.CredentialEntry{testCredentialEntry(t, h.encryption, 1, 1, "first-key"), testCredentialEntry(t, h.encryption, 2, 1, "second-key")}); err != nil {
++				t.Fatal(err)
++			}
++			h.ConfigureDrainingHook(extension.FilterDraining)
++			registerDrainer(t).setAutoDraining(1)
++			// The model cooldown is keyed by the upstream model, which is not gpt-4o here.
++			if test.name == "model cooldown" {
++				for _, ref := range registry.CaptureActiveCredentialRefs([]uint{1}) {
++					if ref.ID == 2 {
++						now := time.Now()
++						registry.SetModelCooldown(ref, "upstream", now.Add(time.Hour), now)
++					}
++				}
++			} else {
++				test.stop(t, registry)
++			}
++			keys := make(chan string, 4)
++			h.forwarder = websocketScriptForwarder{AttemptForwarder: h.forwarder, open: func(_ context.Context, forward ForwardInput) (execution.WebsocketSession, execution.WebsocketResult) {
++				keys <- forward.APIKey
++				session := &websocketScriptSession{done: make(chan struct{})}
++				session.turn = func(ctx context.Context, _ []byte, emit func(context.Context, []byte) error) execution.WebsocketResult {
++					_ = emit(ctx, websocketCompleted("resp_new", ""))
++					return execution.WebsocketResult{DispatchState: execution.DispatchMaybeSent}
++				}
++				return session, execution.WebsocketResult{DispatchState: execution.DispatchNotSent}
++			}}
++			server := httptest.NewServer(engine)
++			defer server.Close()
++			conn := dialGatewayWebsocket(t, server.URL)
++			if err := conn.WriteJSON(map[string]any{"type": "response.create", "model": "public", "input": "one", "store": false}); err != nil {
++				t.Fatal(err)
++			}
++			_, reply, err := conn.ReadMessage()
++			if err != nil || !strings.Contains(string(reply), "response.completed") {
++				t.Fatalf("reply = %s, %v", reply, err)
++			}
++			if got := <-keys; got != test.want {
++				t.Fatalf("key = %q, want %q", got, test.want)
++			}
++		})
++	}
++}
 diff --git a/internal/gateway/handler.go b/internal/gateway/handler.go
-index 929df20..03b7c69 100644
+index 929df20..28d7b0f 100644
 --- a/internal/gateway/handler.go
 +++ b/internal/gateway/handler.go
 @@ -117,6 +117,9 @@ type Handler struct {
@@ -394,7 +660,7 @@ index 929df20..03b7c69 100644
  	modelListLimit      int64
 +	modelListHook       func(protocol.Protocol, []byte) []byte
 +	requestBodyHook     func(protocol.Protocol, state.GroupView, []byte) ([]byte, bool)
-+	drainingHook        func(map[uint]struct{}, map[uint]state.CredentialRef, uint)
++	drainingHook        func(map[uint]struct{}, map[uint]state.CredentialRef, uint) map[uint]struct{}
  	requestBodyLimit    int64
  	logger              *logrus.Logger
  	authFailureEvents   *utils.RateLimitedEventCounter
@@ -408,7 +674,7 @@ index 929df20..03b7c69 100644
  			snapshot, accessKey.ID, selectedRoute.Protocol, metadata.AffinityPrefix, allowedCredentialRefs, metadata.PromptCacheKey,
  		)
  		query.PreferredCredentialID = requestAffinity.preferredCredentialID
-+		handler.filterDraining(query)
++		handler.filterDraining(&query)
  	}
  	iterator := scheduler.New(snapshot, handler.registry, query)
  	handler.executeAttempts(
@@ -425,10 +691,10 @@ index 929df20..03b7c69 100644
  			cachedPrepared = &prepared
  			return prepared
 diff --git a/internal/gateway/http_routes.go b/internal/gateway/http_routes.go
-index 9d43d41..1060228 100644
+index 9d43d41..33d9418 100644
 --- a/internal/gateway/http_routes.go
 +++ b/internal/gateway/http_routes.go
-@@ -7,9 +7,70 @@ import (
+@@ -7,9 +7,71 @@ import (
  	"github.com/gin-gonic/gin"
  
  	"gpt-load/internal/platform/httproute"
@@ -478,14 +744,15 @@ index 9d43d41..1060228 100644
 +	handler.requestBodyHook = hook
 +}
 +
-+// ConfigureDrainingHook installs a filter that drops draining credentials except the preferred one.
-+func (handler *Handler) ConfigureDrainingHook(hook func(map[uint]struct{}, map[uint]state.CredentialRef, uint)) {
++// ConfigureDrainingHook installs a filter that drops draining credentials except the preferred one
++// and returns those kept only as a last resort.
++func (handler *Handler) ConfigureDrainingHook(hook func(map[uint]struct{}, map[uint]state.CredentialRef, uint) map[uint]struct{}) {
 +	handler.drainingHook = hook
 +}
 +
-+func (handler *Handler) filterDraining(query scheduler.Query) {
++func (handler *Handler) filterDraining(query *scheduler.Query) {
 +	if handler.drainingHook != nil {
-+		handler.drainingHook(query.AllowedCredentialIDs, query.AllowedCredentialRefs, query.PreferredCredentialID)
++		query.LastResortCredentialIDs = handler.drainingHook(query.AllowedCredentialIDs, query.AllowedCredentialRefs, query.PreferredCredentialID)
 +	}
 +}
 +
@@ -500,10 +767,10 @@ index 9d43d41..1060228 100644
  
  type dataPlaneRequestContext struct {
 diff --git a/internal/gateway/models.go b/internal/gateway/models.go
-index 294df07..957f614 100644
+index b48c102..6b80b78 100644
 --- a/internal/gateway/models.go
 +++ b/internal/gateway/models.go
-@@ -203,6 +203,9 @@ func (handler *Handler) writeVisibleModelList(
+@@ -210,6 +210,9 @@ func (handler *Handler) writeVisibleModelList(
  		_ = handler.writeReason(ginContext, reasonModelListTooLarge)
  		return
  	}
@@ -514,19 +781,239 @@ index 294df07..957f614 100644
  		"Content-Length": {strconv.Itoa(len(body))},
  		"Content-Type":   {"application/json; charset=utf-8"},
 diff --git a/internal/gateway/websocket_turn.go b/internal/gateway/websocket_turn.go
-index f411ba7..82632a5 100644
+index f411ba7..1ca9507 100644
 --- a/internal/gateway/websocket_turn.go
 +++ b/internal/gateway/websocket_turn.go
 @@ -322,6 +322,9 @@ func (s *websocketConnection) executeTurn(turn websocketTurn) {
  	lineageSession := h.invalidLineageKey(key.ID, protocol.OpenAIResponses, original.metadata)
  	if requiredRef == nil {
  		query.PreferredCredentialID = affinity.preferredCredentialID
-+		h.filterDraining(query)
++		h.filterDraining(&query)
 +	} else {
 +		h.noteBoundHit(requiredRef.ID)
  	}
  	iterator := scheduler.New(snapshot, h.registry, query)
  	redactionCipher, err := h.encryption.NewRedactionCipher(key.ID)
+diff --git a/internal/scheduler/last_resort_test.go b/internal/scheduler/last_resort_test.go
+new file mode 100644
+index 0000000..fbc652f
+--- /dev/null
++++ b/internal/scheduler/last_resort_test.go
+@@ -0,0 +1,168 @@
++package scheduler
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math/rand"
++	"slices"
++	"testing"
++
++	"gpt-load/internal/channel"
++	"gpt-load/internal/state"
++)
++
++// groupedFixture has one group per priority, so that skipping a group drops several credentials.
++func groupedFixture(t *testing.T, priorities []int32, groupOf []uint) (*state.ConfigSnapshot, *state.CredentialRegistry) {
++	t.Helper()
++	input := state.CompileInput{ChannelRegistry: channel.NewRegistry()}
++	for index, priority := range priorities {
++		id := uint(index + 1)
++		input.Groups = append(input.Groups, state.GroupConfig{
++			ID: id, Name: fmt.Sprintf("group-%d", id), ChannelID: channel.OpenAI,
++			ConnectionType: "api_key", Params: json.RawMessage(`{}`), Enabled: true, Priority: priority,
++			Models: []state.ModelConfig{{ID: "gpt-4o"}},
++		})
++	}
++	entries := make([]state.CredentialEntry, 0, len(groupOf))
++	for index, groupID := range groupOf {
++		id := uint(index + 1)
++		entries = append(entries, state.CredentialEntry{ID: id, GroupID: groupID, Version: 1, IdentityGeneration: 1,
++			Status: state.CredentialStatusActive, Fingerprint: fmt.Sprint(id), EncryptedValue: "cipher"})
++	}
++	snapshot, err := state.Compile(input)
++	if err != nil {
++		t.Fatal(err)
++	}
++	snapshot.Revision = 1
++	registry := state.NewCredentialRegistry()
++	if err := registry.ReplaceCredentials(entries); err != nil {
++		t.Fatal(err)
++	}
++	return snapshot, registry
++}
++
++func TestLastResortInvariants(t *testing.T) {
++	random := rand.New(rand.NewSource(1))
++	for scenario := range 2000 {
++		priorities := make([]int32, 1+random.Intn(4))
++		for i := range priorities {
++			priorities[i] = int32(random.Intn(3) * 100)
++		}
++		groupOf := make([]uint, 2+random.Intn(6))
++		lastResorts := map[uint]struct{}{}
++		isLastResort := make([]bool, len(groupOf)+1)
++		for i := range groupOf {
++			groupOf[i] = uint(1 + random.Intn(len(priorities)))
++			if random.Intn(3) == 0 {
++				lastResorts[uint(i+1)] = struct{}{}
++				isLastResort[i+1] = true
++			}
++		}
++		snapshot, registry := groupedFixture(t, priorities, groupOf)
++		query := fairnessQuery(0)
++		query.LastResortCredentialIDs = lastResorts
++		iterator := New(snapshot, registry, query)
++		skipped := map[uint]bool{}
++		skip := func(groupID uint) {
++			skipped[groupID] = true
++			iterator.SkipGroup(groupID)
++		}
++		if random.Intn(5) == 0 {
++			skip(uint(1 + random.Intn(len(priorities))))
++		}
++		tried := map[uint]bool{}
++		var order []uint
++		fail := func(why string) {
++			t.Helper()
++			t.Fatalf("scenario %d: %s: priorities=%v groups=%v lastResorts=%v skipped=%v order=%v",
++				scenario, why, priorities, groupOf, isLastResort[1:], skipped, order)
++		}
++		untried := func(lastResort bool) bool {
++			for i, groupID := range groupOf {
++				id := uint(i + 1)
++				if isLastResort[id] == lastResort && !tried[id] && !skipped[groupID] {
++					return true
++				}
++			}
++			return false
++		}
++		for {
++			selected, err := iterator.Next()
++			if err != nil {
++				if !errors.Is(err, ErrExhausted) {
++					t.Fatal(err)
++				}
++				break
++			}
++			order = append(order, selected.CredentialID)
++			if tried[selected.CredentialID] {
++				fail("credential repeated")
++			}
++			if skipped[selected.GroupID] {
++				fail("credential of a skipped group")
++			}
++			if isLastResort[selected.CredentialID] && untried(false) {
++				fail("last resort before an untried normal credential")
++			}
++			tried[selected.CredentialID] = true
++			iterator.AdvancePriority(selected)
++			if random.Intn(4) == 0 {
++				skip(selected.GroupID)
++			}
++		}
++		// The upstream priority descent may leave peers of a higher tier untried, but never the whole set of last resorts.
++		triedLastResort := false
++		for id := range tried {
++			triedLastResort = triedLastResort || isLastResort[id]
++		}
++		if untried(true) && !triedLastResort {
++			fail("exhausted without trying any last resort")
++		}
++	}
++}
++
++func TestLastResortCredentials(t *testing.T) {
++	for _, test := range []struct {
++		name        string
++		priorities  []int32
++		lastResorts []uint
++		skip        []uint
++		want        []uint
++	}{
++		{"higher priority waits for a failing lower one", []int32{100, 0}, []uint{1}, nil, []uint{2, 1}},
++		{"waits for every peer", []int32{0, 0, 0}, []uint{1}, nil, []uint{2, 3, 1}},
++		{"several last resorts descend by priority", []int32{100, 0, -100}, []uint{1, 2}, nil, []uint{3, 1, 2}},
++		{"only last resorts", []int32{100, 0}, []uint{1, 2}, nil, []uint{1, 2}},
++		{"peers of a higher priority go before the last resort", []int32{100, 100, 100, 0}, []uint{1}, nil, []uint{2, 4, 3, 1}},
++		{"skipped group stays skipped", []int32{100, 0}, []uint{1}, []uint{1}, []uint{2}},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			snapshot, registry := priorityFixture(t, test.priorities...)
++			query := fairnessQuery(0)
++			query.LastResortCredentialIDs = make(map[uint]struct{})
++			for _, id := range test.lastResorts {
++				query.LastResortCredentialIDs[id] = struct{}{}
++			}
++			iterator := New(snapshot, registry, query)
++			for _, groupID := range test.skip {
++				iterator.SkipGroup(groupID)
++			}
++			var got []uint
++			for range len(test.priorities) + 1 {
++				selected, err := iterator.Next()
++				if err != nil {
++					if !errors.Is(err, ErrExhausted) {
++						t.Fatal(err)
++					}
++					break
++				}
++				got = append(got, selected.CredentialID)
++				iterator.AdvancePriority(selected)
++			}
++			if !slices.Equal(got, test.want) {
++				t.Fatalf("attempts = %v, want %v", got, test.want)
++			}
++		})
++	}
++}
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index df18794..f7b4601 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -30,6 +30,8 @@ type Query struct {
+ 	AllowedCredentialIDs     map[uint]struct{}
+ 	PreferredCredentialID    uint
+ 	AllowedCredentialRefs    map[uint]state.CredentialRef
++	// LastResortCredentialIDs are only selected once every other allowed credential is exhausted.
++	LastResortCredentialIDs map[uint]struct{}
+ 
+ 	// ResponsesWebsocket 非 nil 时按原生 WS 合同准入，不要求 HTTP 资源接口。
+ 	ResponsesWebsocket *execution.WebsocketCapabilities
+@@ -276,6 +278,9 @@ func (iterator *Iterator) withWeightedPool(candidates *candidatePool, modes []ch
+ 			if _, skipped := iterator.skippedGroups[credential.GroupID]; skipped {
+ 				continue
+ 			}
++			if _, lastResort := iterator.query.LastResortCredentialIDs[credential.ID]; lastResort {
++				continue
++			}
+ 			for _, target := range candidates.targetsByGroup[credential.GroupID] {
+ 				if !iterator.targetAvailable(target, credential, modes, now) {
+ 					continue
+@@ -302,6 +307,22 @@ func (iterator *Iterator) Next() (Selection, error) {
+ 	if iterator == nil || iterator.credentials == nil || iterator.progress == nil || iterator.now == nil {
+ 		return Selection{}, ErrExhausted
+ 	}
++	selection, err := iterator.next()
++	if err == nil || len(iterator.query.LastResortCredentialIDs) == 0 {
++		return selection, err
++	}
++	// A failure in a lower priority group must not hide a higher one, whose untried peers go before a last resort.
++	for _, pool := range []*candidatePool{&iterator.regular, &iterator.storeDowngraded} {
++		pool.priorityLimit, pool.lowerPriority = nil, false
++	}
++	if selection, err = iterator.next(); err == nil {
++		return selection, nil
++	}
++	iterator.query.LastResortCredentialIDs = nil
++	return iterator.next()
++}
++
++func (iterator *Iterator) next() (Selection, error) {
+ 	for _, pool := range []*candidatePool{&iterator.regular, &iterator.storeDowngraded} {
+ 		var selected state.CredentialMeta
+ 		var target candidateTarget
 diff --git a/plugins_nyra.go b/plugins_nyra.go
 new file mode 100644
 index 0000000..867c196

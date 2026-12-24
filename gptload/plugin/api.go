@@ -55,12 +55,14 @@ type account struct {
 	groupID      uint
 	credentialID uint
 	subscription bool
+	selectable   bool
+	autoDrained  bool
 }
 
-// hasOtherServing reports whether target's group keeps an enabled, non-draining account for new chats.
+// hasOtherServing reports whether target's group keeps an enabled account for new chats; an auto drain still takes them as a last resort.
 func hasOtherServing(accounts []account, target *account) bool {
 	for _, other := range accounts {
-		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && !other.Draining && other.State != "reauth_required" {
+		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && (!other.Draining || other.autoDrained) && other.State != "reauth_required" {
 			return true
 		}
 	}
@@ -101,6 +103,8 @@ func buildAccount(family string, groupID uint, item control.CredentialItemRespon
 		groupID:      groupID,
 		credentialID: item.CredentialID,
 		subscription: item.ConnectionType == connection.Subscription,
+		// EffectiveStatus ignores a cooldown of a single model, which can still block a new chat.
+		selectable: item.EffectiveStatus == "available" && len(item.ModelCooldowns) == 0,
 	}
 	switch {
 	case item.Name != "":
@@ -178,7 +182,10 @@ func (a *api) list(ctx context.Context) ([]account, error) {
 				return nil, err
 			}
 			for _, item := range response.Items {
-				accounts = append(accounts, buildAccount(family, groupID, item, a.drain.has(item.CredentialID)))
+				entry, draining := a.drain.get(item.CredentialID)
+				acc := buildAccount(family, groupID, item, draining)
+				acc.autoDrained = entry.Auto
+				accounts = append(accounts, acc)
 			}
 			if page >= response.Pagination.TotalPages {
 				break
