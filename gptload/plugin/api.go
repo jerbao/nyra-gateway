@@ -55,6 +55,7 @@ type account struct {
 	groupID      uint
 	credentialID uint
 	subscription bool
+	selectable   bool
 }
 
 // hasOtherServing reports whether target's group keeps an enabled, non-draining account for new chats.
@@ -101,6 +102,8 @@ func buildAccount(family string, groupID uint, item control.CredentialItemRespon
 		groupID:      groupID,
 		credentialID: item.CredentialID,
 		subscription: item.ConnectionType == connection.Subscription,
+		// EffectiveStatus ignores a cooldown of a single model, which can still block a new chat.
+		selectable: item.EffectiveStatus == "available" && len(item.ModelCooldowns) == 0,
 	}
 	switch {
 	case item.Name != "":

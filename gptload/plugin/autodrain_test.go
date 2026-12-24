@@ -1,6 +1,7 @@
 package nyra
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -84,6 +85,36 @@ func (f *patchFixture) hot(t *testing.T, credentialID uint, now time.Time) {
 func (f *patchFixture) cool(t *testing.T, credentialID uint, now time.Time) {
 	t.Helper()
 	f.setQuota(t, credentialID, 0.10, now.Add(time.Hour))
+}
+
+// cooldownAccount puts the whole credential in cooldown and returns how to clear it.
+func (f *patchFixture) cooldownAccount(t *testing.T, credentialID uint, until time.Time) func() {
+	t.Helper()
+	if !f.registry.SetCooldown(credentialID, until) {
+		t.Fatal("fixture: account cooldown not set")
+	}
+	return func() {
+		if !f.registry.ClearCooldownIfMatch(credentialID, until) {
+			t.Fatal("fixture: account cooldown not cleared")
+		}
+	}
+}
+
+// cooldownModel puts one model of the credential in cooldown and returns how to clear it.
+func (f *patchFixture) cooldownModel(t *testing.T, credentialID uint, until time.Time) func() {
+	t.Helper()
+	ref, ok := f.registry.CredentialRef(credentialID)
+	if !ok {
+		t.Fatal("fixture: no credential ref")
+	}
+	if accepted, _ := f.registry.SetModelCooldown(ref, "gpt-5.2", until, time.Now()); !accepted {
+		t.Fatal("fixture: model cooldown not set")
+	}
+	return func() {
+		if !f.registry.ClearModelCooldowns(credentialID) {
+			t.Fatal("fixture: model cooldown not cleared")
+		}
+	}
 }
 
 func TestAutoDrainFixtureSeesQuota(t *testing.T) {
@@ -481,6 +512,14 @@ func TestAutoDrainNeedsAReadyPeer(t *testing.T) {
 			f.setQuota(t, f.others[0].credentialID, 1, now.Add(time.Hour))
 		}},
 		{"peer without observation", func(*testing.T, *patchFixture, time.Time) {}},
+		{"peer in account cooldown", func(t *testing.T, f *patchFixture, now time.Time) {
+			f.cool(t, f.others[0].credentialID, now)
+			f.cooldownAccount(t, f.others[0].credentialID, now.Add(time.Hour))
+		}},
+		{"peer with one model in cooldown", func(t *testing.T, f *patchFixture, now time.Time) {
+			f.cool(t, f.others[0].credentialID, now)
+			f.cooldownModel(t, f.others[0].credentialID, now.Add(time.Hour))
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv(autoDrainEnv, "")
@@ -566,6 +605,130 @@ func TestSweepRewritesFileAfterFailedClear(t *testing.T) {
 	f.api.sweepDraining(now)
 	if persisted() {
 		t.Fatal("the next sweep must write the cleared entry to the file")
+	}
+}
+
+func TestAutoDrainReleasesDuringPeerCooldownAndDrainsAgainAfter(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		cooldown func(*patchFixture, *testing.T, uint, time.Time) func()
+		expire   bool
+	}{
+		{"account cooldown expires", (*patchFixture).cooldownAccount, true},
+		{"account cooldown cleared", (*patchFixture).cooldownAccount, false},
+		{"model cooldown expires", (*patchFixture).cooldownModel, true},
+		{"model cooldown cleared", (*patchFixture).cooldownModel, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(autoDrainEnv, "")
+			f := newPatchFixture(t)
+			now := time.Now()
+			peer := f.others[0].credentialID
+			f.hot(t, f.account, now)
+			f.cool(t, peer, now)
+			f.api.autoDrain(t.Context(), now)
+			if !f.api.drain.has(f.account) {
+				t.Fatal("fixture: account must be drained first")
+			}
+			// The listing reads cooldowns against the real clock, so expiry needs a real wait.
+			length := time.Hour
+			if c.expire {
+				length = 3 * time.Second
+			}
+			until := time.Now().Add(length)
+			clearCooldown := c.cooldown(f, t, peer, until)
+			f.api.autoDrain(t.Context(), now)
+			if f.api.drain.has(f.account) {
+				t.Fatal("the auto drain must end while the peer is in cooldown")
+			}
+			if c.expire {
+				time.Sleep(time.Until(until) + 100*time.Millisecond)
+			} else {
+				clearCooldown()
+			}
+			f.api.autoDrain(t.Context(), now)
+			if entry, ok := f.api.drain.get(f.account); !ok || !entry.Auto {
+				t.Fatalf("the account must be auto drained again: %+v ok=%v", entry, ok)
+			}
+		})
+	}
+}
+
+// deleteAccount removes the fixture's first credential through the control service.
+func (f *patchFixture) deleteAccount(t *testing.T) {
+	t.Helper()
+	if err := f.api.deps.Service.DeleteGroupCredential(t.Context(), f.group, f.account); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// persistedDrain reads the entry back from the drain file.
+func (f *patchFixture) persistedDrain(id uint) (drainEntry, bool) {
+	var d drainSet
+	d.load(f.api.drain.path)
+	return d.get(id)
+}
+
+func TestSweepForgetsAutoEntryOfDeletedAccount(t *testing.T) {
+	for _, env := range []string{"", "off"} {
+		t.Run("env="+env, func(t *testing.T) {
+			t.Setenv(autoDrainEnv, "")
+			f := newPatchFixtureGroups(t, 3)
+			now := time.Now()
+			f.hot(t, f.account, now)
+			f.cool(t, f.others[0].credentialID, now)
+			f.api.autoDrain(t.Context(), now)
+			if _, ok := f.persistedDrain(f.account); !ok {
+				t.Fatal("fixture: auto drain must be in the file")
+			}
+			f.deleteAccount(t)
+			t.Setenv(autoDrainEnv, env)
+			f.api.sweepDraining(now)
+			if f.api.drain.has(f.account) {
+				t.Fatal("the entry of a deleted account must leave memory")
+			}
+			if entry, ok := f.persistedDrain(f.account); ok {
+				t.Fatalf("the entry of a deleted account must leave the file: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestAutoDrainKeepsManualEntryOfDeletedAccount(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixtureGroups(t, 3)
+	if code, _ := f.patch(t, `{"draining":true}`); code != 200 {
+		t.Fatalf("manual drain -> %d", code)
+	}
+	f.deleteAccount(t)
+	f.api.autoDrain(t.Context(), time.Now())
+	if entry, ok := f.api.drain.get(f.account); !ok || entry.Auto {
+		t.Fatalf("manual entry must stay in memory: %+v ok=%v", entry, ok)
+	}
+	if entry, ok := f.persistedDrain(f.account); !ok || entry.Auto {
+		t.Fatalf("manual entry must stay in the file: %+v ok=%v", entry, ok)
+	}
+}
+
+func TestAutoDrainFailedListingPrunesNothing(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixture(t)
+	now := time.Now()
+	if _, err := f.api.drain.setAuto(f.account, f.group, now); err != nil {
+		t.Fatal(err)
+	}
+	f.deleteAccount(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := f.api.list(ctx); err == nil {
+		t.Fatal("fixture: the listing must fail")
+	}
+	f.api.autoDrain(ctx, now)
+	if !f.api.drain.has(f.account) {
+		t.Fatal("a failed listing must not prune from memory")
+	}
+	if _, ok := f.persistedDrain(f.account); !ok {
+		t.Fatal("a failed listing must not prune from the file")
 	}
 }
 

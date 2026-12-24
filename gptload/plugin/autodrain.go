@@ -31,11 +31,11 @@ func quotaHot(acc account, now time.Time) bool {
 	return false
 }
 
-// hasOtherReady is stricter than hasOtherServing: the other account must also have quota left.
+// hasOtherReady is stricter than hasOtherServing: the other account must also have quota left and no cooldown.
 func hasOtherReady(accounts []account, target *account) bool {
 	for _, other := range accounts {
 		// State is from the start of the sweep; Draining also covers a drain made in this sweep.
-		if other.ID != target.ID && other.groupID == target.groupID && !other.Draining && other.State == "ready" {
+		if other.ID != target.ID && other.groupID == target.groupID && !other.Draining && other.State == "ready" && other.selectable {
 			return true
 		}
 	}
@@ -55,6 +55,13 @@ func (a *api) autoDrain(ctx context.Context, now time.Time) {
 	if err != nil {
 		logrus.Warnf("nyra plugin: auto drain list: %v", err)
 		return
+	}
+	listed := make(map[uint]bool, len(accounts))
+	for _, acc := range accounts {
+		listed[acc.credentialID] = true
+	}
+	if err := a.drain.pruneAuto(listed); err != nil {
+		logrus.Warnf("nyra plugin: prune auto drains: %v", err)
 	}
 	for i := range accounts {
 		acc := &accounts[i]

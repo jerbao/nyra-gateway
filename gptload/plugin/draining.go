@@ -114,6 +114,23 @@ func (d *drainSet) clear(id uint) error {
 	return d.saveLocked()
 }
 
+// pruneAuto forgets the auto entries of credentials that no longer exist.
+func (d *drainSet) pruneAuto(listed map[uint]bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	pruned := false
+	for id, entry := range d.entries {
+		if entry.Auto && !listed[id] {
+			delete(d.entries, id)
+			pruned = true
+		}
+	}
+	if !pruned {
+		return nil
+	}
+	return d.saveLocked()
+}
+
 // sweep disables every manual entry idle for longer than ttl and forgets it; a failed disable is retried next sweep.
 func (d *drainSet) sweep(now time.Time, ttl time.Duration, disable func(groupID, credentialID uint) error) {
 	d.mu.Lock()
