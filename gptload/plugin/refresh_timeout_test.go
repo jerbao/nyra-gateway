@@ -7,10 +7,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"gorm.io/gorm"
 )
 
@@ -111,14 +114,15 @@ func wantManualDrain(t *testing.T, acc map[string]any) {
 	}
 }
 
-// Waits out the real refreshDeadline and answerDeadline, both constants. The two requests run at once,
+// Waits out the real refreshDeadline and answerDeadline, both constants. The requests run at once,
 // so the suite pays only the longer wait. No t.Parallel: the fixture uses t.Setenv.
 func TestUsageRefreshDeadlines(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits answerDeadline")
 	}
 	// slow: the refreshes never end, the final listing works. cut: the final listing never ends either.
-	slow, cut := newAutoDrainedFixture(t), newAutoDrainedFixture(t)
+	// late: like slow, but the first listing alone takes 3 s; refreshDeadline still counts from the request.
+	slow, cut, late := newAutoDrainedFixture(t), newAutoDrainedFixture(t), newAutoDrainedFixture(t)
 	slow.wantDrainJSON(t, slow.id, "draining", true, true)
 	cut.wantDrainJSON(t, cut.id, "draining", true, true)
 
@@ -137,7 +141,22 @@ func TestUsageRefreshDeadlines(t *testing.T) {
 		}
 	})
 
+	lateRefresh := newStall(t)
+	var lateFinalAt time.Time
+	late.gateRefresh(t, lateRefresh.hold, func(n int32, tx *gorm.DB) {
+		switch n {
+		case 1:
+			time.Sleep(3 * time.Second)
+		case 2:
+			lateFinalAt = time.Now()
+			if err := late.db.Exec("UPDATE credentials SET name = ? WHERE id = ?", "renamed", late.account).Error; err != nil {
+				_ = tx.AddError(err)
+			}
+		}
+	})
+
 	start := time.Now()
+	lateRec, lateAnswered := late.serveRefresh()
 	slowRec, slowAnswered := slow.serveRefresh()
 	cutRec, cutAnswered := cut.serveRefresh()
 
@@ -166,6 +185,7 @@ func TestUsageRefreshDeadlines(t *testing.T) {
 		}
 	}
 	wait("slow refresh", slowAnswered, refreshDeadline, answerDeadline)
+	wait("slow first listing", lateAnswered, refreshDeadline, answerDeadline)
 	// 15 s is what the quota plugin waits.
 	wait("stuck listing", cutAnswered, answerDeadline, 15*time.Second)
 
@@ -174,6 +194,17 @@ func TestUsageRefreshDeadlines(t *testing.T) {
 	}
 	if cutListing.stuck.Load() != 1 || cutListing.returned.Load() != 0 {
 		t.Fatalf("final listings stuck=%d returned=%d, want 1 still running", cutListing.stuck.Load(), cutListing.returned.Load())
+	}
+
+	if want := int32(1 + len(late.others)); lateRefresh.stuck.Load() != want || lateRefresh.returned.Load() != 0 {
+		t.Fatalf("slow first listing: refreshes stuck=%d returned=%d, want %d still running", lateRefresh.stuck.Load(), lateRefresh.returned.Load(), want)
+	}
+	lateFetchedAt, lateAccounts := refreshUsage(t, lateRec)
+	if got := lateAccounts[late.id]["name"]; got != "renamed" {
+		t.Errorf("slow first listing: name = %v, want the one of the final listing", got)
+	}
+	if lateFetchedAt.Before(lateFinalAt.Truncate(time.Second)) {
+		t.Errorf("slow first listing: fetched_at = %v, want the final listing, not before %v", lateFetchedAt, lateFinalAt)
 	}
 
 	_, accounts := refreshUsage(t, slowRec)
@@ -228,6 +259,9 @@ func TestUsageRefreshFinalListingFailure(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newAutoDrainedFixture(t)
+			previous := logrus.StandardLogger().ReplaceHooks(logrus.LevelHooks{})
+			t.Cleanup(func() { logrus.StandardLogger().ReplaceHooks(previous) })
+			logged := logtest.NewGlobal()
 			f.gateRefresh(t, failRefresh, func(n int32, tx *gorm.DB) {
 				if n == 2 {
 					test.fail(tx)
@@ -246,6 +280,28 @@ func TestUsageRefreshFinalListingFailure(t *testing.T) {
 			}
 			if rec.Code != test.code || body["error"] == nil || body["providers"] != nil {
 				t.Fatalf("GET /usage/refresh -> %d %s, want %d with an error only", rec.Code, rec.Body, test.code)
+			}
+			if test.name != "panic" {
+				return
+			}
+			panics := 0
+			for _, entry := range logged.AllEntries() {
+				line, err := entry.String()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(line, "listing blew up") {
+					t.Errorf("log carries the panic value: %s", line)
+				}
+				if strings.Contains(entry.Message, "nyra plugin: usage refresh listing panicked") {
+					panics++
+					if entry.Level != logrus.ErrorLevel {
+						t.Errorf("level = %v, want error", entry.Level)
+					}
+				}
+			}
+			if panics != 1 {
+				t.Errorf("panic logged %d times, want 1", panics)
 			}
 		})
 	}

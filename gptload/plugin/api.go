@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sirupsen/logrus"
 
 	"gpt-load/internal/connection"
 	"gpt-load/internal/control"
@@ -249,7 +250,7 @@ func (a *api) usage(c *gin.Context) { a.respondUsage(c) }
 
 func (a *api) usageRefresh(c *gin.Context) {
 	ctx := c.Request.Context()
-	answerBy := time.Now().Add(answerDeadline)
+	start := time.Now()
 	rows, err := a.rows(ctx)
 	if err != nil {
 		writeError(c, err)
@@ -274,7 +275,7 @@ func (a *api) usageRefresh(c *gin.Context) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(refreshDeadline):
+	case <-time.After(time.Until(start.Add(refreshDeadline))):
 	case <-ctx.Done():
 		return
 	}
@@ -287,7 +288,10 @@ func (a *api) usageRefresh(c *gin.Context) {
 	go func() {
 		result := listing{err: errors.New("listing panicked")}
 		defer func() {
-			_ = recover()
+			// The panic value stays out of the log, as in the upstream handler recovery.
+			if recover() != nil {
+				logrus.Error("nyra plugin: usage refresh listing panicked")
+			}
 			listed <- result
 		}()
 		result.rows, result.err = a.rows(ctx)
@@ -299,7 +303,7 @@ func (a *api) usageRefresh(c *gin.Context) {
 			return
 		}
 		rows, listedAt = result.rows, time.Now()
-	case <-time.After(time.Until(answerBy)):
+	case <-time.After(time.Until(start.Add(answerDeadline))):
 	case <-ctx.Done():
 		return
 	}
