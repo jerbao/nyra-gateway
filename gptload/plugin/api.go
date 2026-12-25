@@ -258,8 +258,8 @@ func (a *api) usageRefresh(c *gin.Context) {
 	}
 	listedAt := time.Now()
 	var wg sync.WaitGroup
+	// The refreshes outlive the answer: a token exchange cut midway leaves the account in outcome_unknown.
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 2*refreshDeadline)
-	defer cancel()
 	for _, entry := range a.build(rows) {
 		if !entry.subscription {
 			continue
@@ -272,7 +272,7 @@ func (a *api) usageRefresh(c *gin.Context) {
 		}(entry.groupID, entry.credentialID)
 	}
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() { wg.Wait(); cancel(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(time.Until(start.Add(refreshDeadline))):
