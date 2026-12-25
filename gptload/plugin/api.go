@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sirupsen/logrus"
 
 	"gpt-load/internal/connection"
 	"gpt-load/internal/control"
@@ -23,7 +24,9 @@ import (
 
 const (
 	refreshDeadline = 12 * time.Second
-	pageSize        = 100
+	// answerDeadline stays under the 15 s that the quota plugin waits.
+	answerDeadline = 14 * time.Second
+	pageSize       = 100
 )
 
 var families = []string{"claude", "codex", "gemini"}
@@ -40,29 +43,30 @@ type window struct {
 }
 
 type account struct {
-	ID       string   `json:"id"`
-	Family   string   `json:"family,omitempty"`
-	Label    string   `json:"label"`
-	Name     string   `json:"name"`
-	Email    string   `json:"email"`
-	Enabled  bool     `json:"enabled"`
-	Draining bool     `json:"draining,omitempty"`
-	State    string   `json:"state"`
-	Reason   string   `json:"reason"`
-	ResetsAt string   `json:"resets_at,omitempty"`
-	Windows  []window `json:"windows"`
+	ID       string `json:"id"`
+	Family   string `json:"family,omitempty"`
+	Label    string `json:"label"`
+	Name     string `json:"name"`
+	Email    string `json:"email"`
+	Enabled  bool   `json:"enabled"`
+	Draining bool   `json:"draining,omitempty"`
+	// AutoDraining marks a quota drain, which never disables the account, unlike a manual one left to finish.
+	AutoDraining bool     `json:"auto_draining,omitempty"`
+	State        string   `json:"state"`
+	Reason       string   `json:"reason"`
+	ResetsAt     string   `json:"resets_at,omitempty"`
+	Windows      []window `json:"windows"`
 
 	groupID      uint
 	credentialID uint
 	subscription bool
 	selectable   bool
-	autoDrained  bool
 }
 
 // hasOtherServing reports whether target's group keeps an enabled account for new chats; an auto drain still takes them as a last resort.
 func hasOtherServing(accounts []account, target *account) bool {
 	for _, other := range accounts {
-		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && (!other.Draining || other.autoDrained) && other.State != "reauth_required" {
+		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && (!other.Draining || other.AutoDraining) && other.State != "reauth_required" {
 			return true
 		}
 	}
@@ -71,10 +75,8 @@ func hasOtherServing(accounts []account, target *account) bool {
 
 type api struct {
 	deps extension.Deps
-	mu   sync.Mutex
 	// patchMu serialises account PATCHes so two drains cannot both pass the last-serving check.
 	patchMu sync.Mutex
-	last    gin.H
 	logins  logins
 	drain   *drainSet
 }
@@ -158,7 +160,33 @@ func buildAccount(family string, groupID uint, item control.CredentialItemRespon
 	return result
 }
 
+type credentialRow struct {
+	family  string
+	groupID uint
+	item    control.CredentialItemResponse
+}
+
 func (a *api) list(ctx context.Context) ([]account, error) {
+	rows, err := a.rows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return a.build(rows), nil
+}
+
+// build reads the drain state at call time, so rows listed earlier still get the current one.
+func (a *api) build(rows []credentialRow) []account {
+	var accounts []account
+	for _, row := range rows {
+		entry, draining := a.drain.get(row.item.CredentialID)
+		acc := buildAccount(row.family, row.groupID, row.item, draining)
+		acc.AutoDraining = acc.Draining && entry.Auto
+		accounts = append(accounts, acc)
+	}
+	return accounts
+}
+
+func (a *api) rows(ctx context.Context) ([]credentialRow, error) {
 	snapshot := a.deps.Manager.Current()
 	if snapshot == nil {
 		return nil, errors.New("no configuration snapshot")
@@ -170,7 +198,7 @@ func (a *api) list(ctx context.Context) ([]account, error) {
 		}
 	}
 	sort.Slice(groupIDs, func(i, j int) bool { return groupIDs[i] < groupIDs[j] })
-	var accounts []account
+	var rows []credentialRow
 	for _, groupID := range groupIDs {
 		family, ok := channelFamily[string(snapshot.Groups[groupID].ChannelID)]
 		if !ok {
@@ -182,17 +210,14 @@ func (a *api) list(ctx context.Context) ([]account, error) {
 				return nil, err
 			}
 			for _, item := range response.Items {
-				entry, draining := a.drain.get(item.CredentialID)
-				acc := buildAccount(family, groupID, item, draining)
-				acc.autoDrained = entry.Auto
-				accounts = append(accounts, acc)
+				rows = append(rows, credentialRow{family: family, groupID: groupID, item: item})
 			}
 			if page >= response.Pagination.TotalPages {
 				break
 			}
 		}
 	}
-	return accounts, nil
+	return rows, nil
 }
 
 func usageBody(accounts []account, fetchedAt time.Time) gin.H {
@@ -218,25 +243,24 @@ func (a *api) respondUsage(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	body := usageBody(accounts, time.Now())
-	a.mu.Lock()
-	a.last = body
-	a.mu.Unlock()
-	c.JSON(http.StatusOK, body)
+	c.JSON(http.StatusOK, usageBody(accounts, time.Now()))
 }
 
 func (a *api) usage(c *gin.Context) { a.respondUsage(c) }
 
 func (a *api) usageRefresh(c *gin.Context) {
-	accounts, err := a.list(c.Request.Context())
+	ctx := c.Request.Context()
+	start := time.Now()
+	rows, err := a.rows(ctx)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
+	listedAt := time.Now()
 	var wg sync.WaitGroup
+	// The refreshes outlive the answer: a token exchange cut midway leaves the account in outcome_unknown.
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 2*refreshDeadline)
-	defer cancel()
-	for _, entry := range accounts {
+	for _, entry := range a.build(rows) {
 		if !entry.subscription {
 			continue
 		}
@@ -248,21 +272,42 @@ func (a *api) usageRefresh(c *gin.Context) {
 		}(entry.groupID, entry.credentialID)
 	}
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() { wg.Wait(); cancel(); close(done) }()
 	select {
 	case <-done:
-		a.respondUsage(c)
-	case <-time.After(refreshDeadline):
-		a.mu.Lock()
-		last := a.last
-		a.mu.Unlock()
-		if last == nil {
-			a.respondUsage(c)
+	case <-time.After(time.Until(start.Add(refreshDeadline))):
+	case <-ctx.Done():
+		return
+	}
+	type listing struct {
+		rows []credentialRow
+		err  error
+	}
+	// The upstream listing can wait on a write lock that ignores the context.
+	listed := make(chan listing, 1)
+	go func() {
+		result := listing{err: errors.New("listing panicked")}
+		defer func() {
+			// The panic value stays out of the log, as in the upstream handler recovery.
+			if recover() != nil {
+				logrus.Error("nyra plugin: usage refresh listing panicked")
+			}
+			listed <- result
+		}()
+		result.rows, result.err = a.rows(ctx)
+	}()
+	select {
+	case result := <-listed:
+		if result.err != nil {
+			writeError(c, result.err)
 			return
 		}
-		c.JSON(http.StatusOK, last)
-	case <-c.Request.Context().Done():
+		rows, listedAt = result.rows, time.Now()
+	case <-time.After(time.Until(start.Add(answerDeadline))):
+	case <-ctx.Done():
+		return
 	}
+	c.JSON(http.StatusOK, usageBody(a.build(rows), listedAt))
 }
 
 func (a *api) accounts(c *gin.Context) {
