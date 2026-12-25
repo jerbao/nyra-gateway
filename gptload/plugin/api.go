@@ -23,7 +23,9 @@ import (
 
 const (
 	refreshDeadline = 12 * time.Second
-	pageSize        = 100
+	// answerDeadline stays under the 15 s that the quota plugin waits.
+	answerDeadline = 14 * time.Second
+	pageSize       = 100
 )
 
 var families = []string{"claude", "codex", "gemini"}
@@ -157,7 +159,33 @@ func buildAccount(family string, groupID uint, item control.CredentialItemRespon
 	return result
 }
 
+type credentialRow struct {
+	family  string
+	groupID uint
+	item    control.CredentialItemResponse
+}
+
 func (a *api) list(ctx context.Context) ([]account, error) {
+	rows, err := a.rows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return a.build(rows), nil
+}
+
+// build reads the drain state at call time, so rows listed earlier still get the current one.
+func (a *api) build(rows []credentialRow) []account {
+	var accounts []account
+	for _, row := range rows {
+		entry, draining := a.drain.get(row.item.CredentialID)
+		acc := buildAccount(row.family, row.groupID, row.item, draining)
+		acc.AutoDraining = acc.Draining && entry.Auto
+		accounts = append(accounts, acc)
+	}
+	return accounts
+}
+
+func (a *api) rows(ctx context.Context) ([]credentialRow, error) {
 	snapshot := a.deps.Manager.Current()
 	if snapshot == nil {
 		return nil, errors.New("no configuration snapshot")
@@ -169,7 +197,7 @@ func (a *api) list(ctx context.Context) ([]account, error) {
 		}
 	}
 	sort.Slice(groupIDs, func(i, j int) bool { return groupIDs[i] < groupIDs[j] })
-	var accounts []account
+	var rows []credentialRow
 	for _, groupID := range groupIDs {
 		family, ok := channelFamily[string(snapshot.Groups[groupID].ChannelID)]
 		if !ok {
@@ -181,17 +209,14 @@ func (a *api) list(ctx context.Context) ([]account, error) {
 				return nil, err
 			}
 			for _, item := range response.Items {
-				entry, draining := a.drain.get(item.CredentialID)
-				acc := buildAccount(family, groupID, item, draining)
-				acc.AutoDraining = acc.Draining && entry.Auto
-				accounts = append(accounts, acc)
+				rows = append(rows, credentialRow{family: family, groupID: groupID, item: item})
 			}
 			if page >= response.Pagination.TotalPages {
 				break
 			}
 		}
 	}
-	return accounts, nil
+	return rows, nil
 }
 
 func usageBody(accounts []account, fetchedAt time.Time) gin.H {
@@ -223,15 +248,18 @@ func (a *api) respondUsage(c *gin.Context) {
 func (a *api) usage(c *gin.Context) { a.respondUsage(c) }
 
 func (a *api) usageRefresh(c *gin.Context) {
-	accounts, err := a.list(c.Request.Context())
+	ctx := c.Request.Context()
+	answerBy := time.Now().Add(answerDeadline)
+	rows, err := a.rows(ctx)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
+	listedAt := time.Now()
 	var wg sync.WaitGroup
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 2*refreshDeadline)
 	defer cancel()
-	for _, entry := range accounts {
+	for _, entry := range a.build(rows) {
 		if !entry.subscription {
 			continue
 		}
@@ -247,10 +275,35 @@ func (a *api) usageRefresh(c *gin.Context) {
 	select {
 	case <-done:
 	case <-time.After(refreshDeadline):
-	case <-c.Request.Context().Done():
+	case <-ctx.Done():
 		return
 	}
-	a.respondUsage(c)
+	type listing struct {
+		rows []credentialRow
+		err  error
+	}
+	// The upstream listing can wait on a write lock that ignores the context.
+	listed := make(chan listing, 1)
+	go func() {
+		result := listing{err: errors.New("listing panicked")}
+		defer func() {
+			_ = recover()
+			listed <- result
+		}()
+		result.rows, result.err = a.rows(ctx)
+	}()
+	select {
+	case result := <-listed:
+		if result.err != nil {
+			writeError(c, result.err)
+			return
+		}
+		rows, listedAt = result.rows, time.Now()
+	case <-time.After(time.Until(answerBy)):
+	case <-ctx.Done():
+		return
+	}
+	c.JSON(http.StatusOK, usageBody(a.build(rows), listedAt))
 }
 
 func (a *api) accounts(c *gin.Context) {

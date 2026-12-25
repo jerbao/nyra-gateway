@@ -140,7 +140,7 @@ OAuth refresh tokens rotate: if CPA and GPT-Load both refresh the same account, 
 - Patch does not apply on a new GPT-Load tag: release job fails, nothing is pushed, card + WhatsApp as today.
 - Price missing for a model: no `pricing` key for that item (never a zero).
 - Observation missing or failed: account `unavailable` with a reason; never a zero window.
-- Refresh exceeding 12 s: the current state, as in `GET /usage`, with the time of the answer in `fetched_at`.
+- Refresh exceeding 12 s: the accounts are listed again, as in `GET /usage`. If that listing is not done 14 s after the request started, the answer uses the accounts listed at the start, with the current drain state. `fetched_at` is the time of the listing used.
 - Plugin panic: recovered in the route and `ModelList` wrappers; the list passes unchanged.
 
 ## Testing
