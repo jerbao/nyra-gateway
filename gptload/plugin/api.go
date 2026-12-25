@@ -40,29 +40,30 @@ type window struct {
 }
 
 type account struct {
-	ID       string   `json:"id"`
-	Family   string   `json:"family,omitempty"`
-	Label    string   `json:"label"`
-	Name     string   `json:"name"`
-	Email    string   `json:"email"`
-	Enabled  bool     `json:"enabled"`
-	Draining bool     `json:"draining,omitempty"`
-	State    string   `json:"state"`
-	Reason   string   `json:"reason"`
-	ResetsAt string   `json:"resets_at,omitempty"`
-	Windows  []window `json:"windows"`
+	ID       string `json:"id"`
+	Family   string `json:"family,omitempty"`
+	Label    string `json:"label"`
+	Name     string `json:"name"`
+	Email    string `json:"email"`
+	Enabled  bool   `json:"enabled"`
+	Draining bool   `json:"draining,omitempty"`
+	// AutoDraining tells a quota drain, which ends at the reset, from a manual one, which ends disabled.
+	AutoDraining bool     `json:"auto_draining,omitempty"`
+	State        string   `json:"state"`
+	Reason       string   `json:"reason"`
+	ResetsAt     string   `json:"resets_at,omitempty"`
+	Windows      []window `json:"windows"`
 
 	groupID      uint
 	credentialID uint
 	subscription bool
 	selectable   bool
-	autoDrained  bool
 }
 
 // hasOtherServing reports whether target's group keeps an enabled account for new chats; an auto drain still takes them as a last resort.
 func hasOtherServing(accounts []account, target *account) bool {
 	for _, other := range accounts {
-		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && (!other.Draining || other.autoDrained) && other.State != "reauth_required" {
+		if other.ID != target.ID && other.groupID == target.groupID && other.Enabled && (!other.Draining || other.AutoDraining) && other.State != "reauth_required" {
 			return true
 		}
 	}
@@ -184,7 +185,7 @@ func (a *api) list(ctx context.Context) ([]account, error) {
 			for _, item := range response.Items {
 				entry, draining := a.drain.get(item.CredentialID)
 				acc := buildAccount(family, groupID, item, draining)
-				acc.autoDrained = entry.Auto
+				acc.AutoDraining = acc.Draining && entry.Auto
 				accounts = append(accounts, acc)
 			}
 			if page >= response.Pagination.TotalPages {
