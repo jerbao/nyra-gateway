@@ -47,7 +47,7 @@ type account struct {
 	Email    string `json:"email"`
 	Enabled  bool   `json:"enabled"`
 	Draining bool   `json:"draining,omitempty"`
-	// AutoDraining tells a quota drain, which ends at the reset, from a manual one, which ends disabled.
+	// AutoDraining marks a quota drain, which never disables the account, unlike a manual one left to finish.
 	AutoDraining bool     `json:"auto_draining,omitempty"`
 	State        string   `json:"state"`
 	Reason       string   `json:"reason"`
@@ -72,10 +72,8 @@ func hasOtherServing(accounts []account, target *account) bool {
 
 type api struct {
 	deps extension.Deps
-	mu   sync.Mutex
 	// patchMu serialises account PATCHes so two drains cannot both pass the last-serving check.
 	patchMu sync.Mutex
-	last    gin.H
 	logins  logins
 	drain   *drainSet
 }
@@ -219,11 +217,7 @@ func (a *api) respondUsage(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	body := usageBody(accounts, time.Now())
-	a.mu.Lock()
-	a.last = body
-	a.mu.Unlock()
-	c.JSON(http.StatusOK, body)
+	c.JSON(http.StatusOK, usageBody(accounts, time.Now()))
 }
 
 func (a *api) usage(c *gin.Context) { a.respondUsage(c) }
@@ -252,18 +246,11 @@ func (a *api) usageRefresh(c *gin.Context) {
 	go func() { wg.Wait(); close(done) }()
 	select {
 	case <-done:
-		a.respondUsage(c)
 	case <-time.After(refreshDeadline):
-		a.mu.Lock()
-		last := a.last
-		a.mu.Unlock()
-		if last == nil {
-			a.respondUsage(c)
-			return
-		}
-		c.JSON(http.StatusOK, last)
 	case <-c.Request.Context().Done():
+		return
 	}
+	a.respondUsage(c)
 }
 
 func (a *api) accounts(c *gin.Context) {
