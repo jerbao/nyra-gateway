@@ -11,13 +11,14 @@ Covers the GPT-Load gateway with the nyra plugin (`gptload/`). Other parts of th
 - Each side gets its own container, port on 127.0.0.1 and data folder (`/app/data`), with a test `AUTH_KEY`.
 - `GPTLOAD_PLUGIN_NYRA_ACCESS_KEY_IDS` needs the real AccessKey id: create the key, read the id and restart.
 - Fake Claude upstream over HTTPS: the group's `params.base_url` points to it and `SSL_CERT_FILE` to the test certificate.
-  It answers `/v1/messages`, usage and profile, and sets the usage through the `Anthropic-Ratelimit-Unified-5h-*` headers.
+  It answers `/v1/messages`, usage and profile, and sets the usage through the `Anthropic-Ratelimit-Unified-5h-*` and `-7d-*` headers.
 - Fake accounts: `POST /api/credential-stages/import`, then `POST /api/groups` with `staged_credential_ids`.
   One group per scenario, each with its own model alias, fits in a single instance.
 
 ## Scenarios
 
 - Automatic drain: account at 95% next to a peer that is free, at 100%, in cooldown (account and model), without observation and disabled.
+- Thresholds per window: 5h at 90% drains; 7d at 95% does not and at 99% does (`Anthropic-Ratelimit-Unified-7d-*`).
 - The peer stops serving with the first account already drained: measure the answers to new chats until the next sweep.
   One new chat every 2 s for 80 s, with an account 429, a model 429 and a disabled account: statuses must match the base.
 - The peer serves again: new chats return to it and the chats of the drained account stay where they are.

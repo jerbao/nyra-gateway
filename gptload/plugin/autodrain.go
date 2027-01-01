@@ -12,23 +12,34 @@ import (
 const (
 	autoDrainEnv     = "GPTLOAD_PLUGIN_NYRA_AUTO_DRAIN"
 	autoDrainPercent = 90.0
+	// Quota left at the weekly reset is lost, and 10% of a week is many hours of use.
+	autoDrainWeeklyPercent = 99.0
+	weekSeconds            = 7 * 24 * 60 * 60
 
 	autoDrainListTimeout = 10 * time.Second
 )
 
-// quotaHot reports whether an account-scope window is at or above the threshold and has not reset yet.
-func quotaHot(acc account, now time.Time) bool {
+// Codex can report a week as 10079 minutes, so the match allows 5% either way, as its own CLI does.
+func drainPercent(w window) float64 {
+	if w.seconds >= weekSeconds*95/100 && w.seconds <= weekSeconds*105/100 {
+		return autoDrainWeeklyPercent
+	}
+	return autoDrainPercent
+}
+
+// quotaHot returns the first account-scope window at or above its threshold that has not reset yet.
+func quotaHot(acc account, now time.Time) (window, bool) {
 	for _, w := range acc.Windows {
-		if w.Scope != "account" || w.UsedPercent == nil || *w.UsedPercent < autoDrainPercent {
+		if w.Scope != "account" || w.UsedPercent == nil || *w.UsedPercent < drainPercent(w) {
 			continue
 		}
 		// Without a reset time the drain could never end, so such a window does not count.
 		reset, err := time.Parse(time.RFC3339, w.ResetsAt)
 		if err == nil && reset.After(now) {
-			return true
+			return w, true
 		}
 	}
-	return false
+	return window{}, false
 }
 
 // quotaLeft reports whether every exhausted account-scope window has already reset: without traffic the
@@ -81,7 +92,7 @@ func (a *api) autoDrain(ctx context.Context, now time.Time) {
 	}
 	for i := range accounts {
 		acc := &accounts[i]
-		hot := quotaHot(*acc, now)
+		hotWindow, hot := quotaHot(*acc, now)
 		entry, drained := a.drain.get(acc.credentialID)
 		switch {
 		case drained && entry.Auto && (!hot || !enabled || !hasOtherReady(accounts, acc, now)):
@@ -97,7 +108,7 @@ func (a *api) autoDrain(ctx context.Context, now time.Time) {
 			}
 			if set {
 				acc.Draining = true
-				logrus.Infof("nyra plugin: %s crossed %.0f%% of its quota, draining until the reset", acc.Label, autoDrainPercent)
+				logrus.Infof("nyra plugin: %s crossed %.0f%% of its %q quota window, draining until the reset", acc.Label, drainPercent(hotWindow), hotWindow.Label)
 			}
 		}
 	}
