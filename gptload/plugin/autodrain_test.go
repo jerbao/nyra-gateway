@@ -3,16 +3,22 @@ package nyra
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"gpt-load/internal/control"
 	"gpt-load/internal/storage/models"
+
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestQuotaHot(t *testing.T) {
@@ -35,16 +41,16 @@ func TestQuotaHot(t *testing.T) {
 		{"used nil", window{Scope: "account", ResetsAt: future}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := quotaHot(account{Windows: []window{c.w}}, now); got != c.want {
+			if _, got := quotaHot(account{Windows: []window{c.w}}, now); got != c.want {
 				t.Fatalf("quotaHot(%+v) = %v, want %v", c.w, got, c.want)
 			}
 		})
 	}
-	if quotaHot(account{}, now) {
+	if _, got := quotaHot(account{}, now); got {
 		t.Fatal("account without windows must not be hot")
 	}
 	cool, hot := window{Scope: "account", UsedPercent: fp(10), ResetsAt: future}, window{Scope: "account", UsedPercent: fp(95), ResetsAt: future}
-	if !quotaHot(account{Windows: []window{cool, hot}}, now) {
+	if _, got := quotaHot(account{Windows: []window{cool, hot}}, now); !got {
 		t.Fatal("any hot window makes the account hot")
 	}
 }
@@ -52,17 +58,29 @@ func TestQuotaHot(t *testing.T) {
 // setQuota writes the observation row that the control service lists for the credential.
 func (f *patchFixture) setQuota(t *testing.T, credentialID uint, utilization float64, resetAt time.Time) {
 	t.Helper()
+	f.setWindows(t, credentialID, quotaWindow("5h", 0, utilization, resetAt))
+}
+
+// quotaWindow builds an account-scope observation window; seconds 0 leaves the duration out.
+func quotaWindow(id string, seconds int64, utilization float64, resetAt time.Time) control.ObservationQuotaWindow {
+	resetMS := resetAt.UnixMilli()
+	w := control.ObservationQuotaWindow{
+		ID: id, Label: id, Scope: "account", Unit: "ratio",
+		Utilization: &utilization, ResetAtMS: &resetMS, State: "available",
+	}
+	if seconds != 0 {
+		w.WindowSeconds = &seconds
+	}
+	return w
+}
+
+func (f *patchFixture) setWindows(t *testing.T, credentialID uint, windows ...control.ObservationQuotaWindow) {
+	t.Helper()
 	var credential models.Credential
 	if err := f.db.Where("id = ?", credentialID).Take(&credential).Error; err != nil {
 		t.Fatal(err)
 	}
-	resetMS := resetAt.UnixMilli()
-	snapshot, err := json.Marshal(control.CredentialObservationSnapshot{
-		QuotaWindows: []control.ObservationQuotaWindow{{
-			ID: "five-hour", Label: "5h", Scope: "account", Unit: "ratio",
-			Utilization: &utilization, ResetAtMS: &resetMS, State: "available",
-		}},
-	})
+	snapshot, err := json.Marshal(control.CredentialObservationSnapshot{QuotaWindows: windows})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +144,7 @@ func TestAutoDrainFixtureSeesQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, acc := range accounts {
-		if acc.ID == f.id && !quotaHot(acc, now) {
+		if _, got := quotaHot(acc, now); acc.ID == f.id && !got {
 			t.Fatalf("fixture quota not visible: %+v", acc.Windows)
 		}
 	}
@@ -805,4 +823,209 @@ func TestSweepKeepsManualDrainWithoutReadyPeer(t *testing.T) {
 	if entry, ok := f.api.drain.get(f.account); !ok || entry.Auto {
 		t.Fatalf("manual drain must survive the sweep: %+v ok=%v", entry, ok)
 	}
+}
+
+const (
+	fiveHours  = 5 * 60 * 60
+	sevenDays  = 7 * 24 * 60 * 60
+	thirtyDays = 30 * 24 * 60 * 60
+)
+
+func TestQuotaHotThresholdPerWindow(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour).Format(time.RFC3339)
+	w := func(seconds int64, used float64) window {
+		return window{Scope: "account", UsedPercent: fp(used), ResetsAt: future, seconds: seconds}
+	}
+	expired := w(sevenDays, 99)
+	expired.ResetsAt = now.Add(-time.Hour).Format(time.RFC3339)
+	// hot is the index of the window quotaHot must return, -1 when the account is not hot.
+	type testCase struct {
+		name    string
+		windows []window
+		hot     int
+	}
+	cases := []testCase{
+		{"7d at 99 already reset", []window{expired}, -1},
+		{"5h at 89.9", []window{w(fiveHours, 89.9)}, -1},
+		{"5h at 90", []window{w(fiveHours, 90)}, 0},
+		{"30d at 90", []window{w(thirtyDays, 90)}, 0},
+		{"no duration at 90", []window{w(0, 90)}, 0},
+		{"5h low and 7d at 95", []window{w(fiveHours, 10), w(sevenDays, 95)}, -1},
+		{"5h at 90 before low 7d", []window{w(fiveHours, 90), w(sevenDays, 10)}, 0},
+		{"5h at 90 after low 7d", []window{w(sevenDays, 10), w(fiveHours, 90)}, 1},
+		{"7d at 99 after low 5h", []window{w(fiveHours, 10), w(sevenDays, 99)}, 1},
+		{"7d at 99 before low 5h", []window{w(sevenDays, 99), w(fiveHours, 10)}, 0},
+		{"7d at 95 listed before 5h at 90", []window{w(sevenDays, 95), w(fiveHours, 90)}, 1},
+		{"both hot, 5h first", []window{w(fiveHours, 90), w(sevenDays, 99)}, 0},
+		{"both hot, 7d first", []window{w(sevenDays, 99), w(fiveHours, 90)}, 0},
+	}
+	for _, seconds := range []int64{574559, 635041} {
+		cases = append(cases,
+			testCase{fmt.Sprintf("%ds at 89.9", seconds), []window{w(seconds, 89.9)}, -1},
+			testCase{fmt.Sprintf("%ds at 90", seconds), []window{w(seconds, 90)}, 0})
+	}
+	// 604740 is the 10079-minute week that Codex can report.
+	for _, seconds := range []int64{574560, 604740, 604800, 635040} {
+		cases = append(cases,
+			testCase{fmt.Sprintf("%ds at 98.9", seconds), []window{w(seconds, 98.9)}, -1},
+			testCase{fmt.Sprintf("%ds at 99", seconds), []window{w(seconds, 99)}, 0})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var want window
+			if c.hot >= 0 {
+				want = c.windows[c.hot]
+			}
+			got, hot := quotaHot(account{Windows: c.windows}, now)
+			if hot != (c.hot >= 0) || got != want {
+				t.Fatalf("quotaHot(%+v) = %+v, %v; want %+v, %v", c.windows, got, hot, want, c.hot >= 0)
+			}
+		})
+	}
+}
+
+func TestAutoDrainLogNamesTheHotWindow(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		windows func(now time.Time) []control.ObservationQuotaWindow
+		want    string
+	}{
+		{"7d", func(now time.Time) []control.ObservationQuotaWindow {
+			return []control.ObservationQuotaWindow{
+				quotaWindow("5h", fiveHours, 0.10, now.Add(time.Hour)),
+				quotaWindow("7d", sevenDays, 0.99, now.Add(48*time.Hour)),
+			}
+		}, `crossed 99% of its "7d" quota window`},
+		// The 7d window is listed first and is above 90%, but below its own threshold.
+		{"5h", func(now time.Time) []control.ObservationQuotaWindow {
+			return []control.ObservationQuotaWindow{
+				quotaWindow("7d", sevenDays, 0.95, now.Add(48*time.Hour)),
+				quotaWindow("5h", fiveHours, 0.90, now.Add(time.Hour)),
+			}
+		}, `crossed 90% of its "5h" quota window`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(autoDrainEnv, "")
+			f := newPatchFixture(t)
+			now := time.Now()
+			f.setWindows(t, f.account, c.windows(now)...)
+			f.cool(t, f.others[0].credentialID, now)
+			accounts, err := f.api.list(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(accounts, func(a account) bool { return a.ID == f.id })
+			if i < 0 {
+				t.Fatal("fixture account not listed")
+			}
+			want := "nyra plugin: " + accounts[i].Label + " " + c.want + ", draining until the reset"
+
+			logger := logrus.StandardLogger()
+			previous := logger.ReplaceHooks(logrus.LevelHooks{})
+			t.Cleanup(func() { logger.ReplaceHooks(previous) })
+			hook := logtest.NewLocal(logger)
+			f.api.autoDrain(t.Context(), now)
+
+			var got []string
+			for _, entry := range hook.AllEntries() {
+				if strings.Contains(entry.Message, " crossed ") {
+					got = append(got, entry.Message)
+				}
+			}
+			if !slices.Equal(got, []string{want}) {
+				t.Fatalf("drain log = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// weekly writes a low 5h window next to a 7d window at the given utilization.
+func (f *patchFixture) weekly(t *testing.T, credentialID uint, utilization float64, now time.Time) {
+	t.Helper()
+	f.setWindows(t, credentialID,
+		quotaWindow("5h", fiveHours, 0.10, now.Add(time.Hour)),
+		quotaWindow("7d", sevenDays, utilization, now.Add(48*time.Hour)))
+}
+
+func TestAutoDrainWeeklyWindowFromObservation(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		utilization float64
+		want        bool
+	}{
+		{"95", 0.95, false},
+		{"98.9", 0.989, false},
+		{"99", 0.99, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(autoDrainEnv, "")
+			f := newPatchFixture(t)
+			now := time.Now()
+			f.weekly(t, f.account, c.utilization, now)
+			f.cool(t, f.others[0].credentialID, now)
+			f.api.autoDrain(t.Context(), now)
+			if got := f.api.drain.has(f.account); got != c.want {
+				t.Fatalf("7d at %v: drained = %v, want %v", c.utilization, got, c.want)
+			}
+		})
+	}
+}
+
+// The drain file outlives the process, so it can hold an entry that the 7d threshold no longer justifies.
+func TestAutoDrainReleasesWeeklyEntryBelowThreshold(t *testing.T) {
+	t.Setenv(autoDrainEnv, "")
+	f := newPatchFixture(t)
+	now := time.Now()
+	if _, err := f.api.drain.setAuto(f.account, f.group, now); err != nil {
+		t.Fatal(err)
+	}
+	f.cool(t, f.others[0].credentialID, now)
+
+	f.weekly(t, f.account, 0.99, now)
+	f.api.autoDrain(t.Context(), now)
+	if !f.api.drain.has(f.account) {
+		t.Fatal("control: at 99% the entry must stay")
+	}
+	f.weekly(t, f.account, 0.95, now)
+	f.api.autoDrain(t.Context(), now)
+	if f.api.drain.has(f.account) {
+		t.Fatal("7d at 95% must be released by the next sweep")
+	}
+	if _, ok := f.persistedDrain(f.account); ok {
+		t.Fatal("the released entry must leave the drain file")
+	}
+}
+
+func TestWindowSecondsStaysOutOfJSON(t *testing.T) {
+	f := newPatchFixture(t)
+	f.weekly(t, f.account, 0.95, time.Now())
+	accounts, err := f.api.list(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, acc := range accounts {
+		if acc.ID != f.id {
+			continue
+		}
+		if len(acc.Windows) != 2 || acc.Windows[0].seconds != fiveHours || acc.Windows[1].seconds != sevenDays {
+			t.Fatalf("durations not read from the observation: %+v", acc.Windows)
+		}
+		raw, err := json.Marshal(acc.Windows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var windows []map[string]any
+		if err := json.Unmarshal(raw, &windows); err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range windows {
+			keys := slices.Sorted(maps.Keys(w))
+			if !slices.Equal(keys, []string{"label", "resets_at", "scope", "used_percent"}) {
+				t.Fatalf("window JSON keys = %v: %s", keys, raw)
+			}
+		}
+		return
+	}
+	t.Fatal("fixture account not listed")
 }

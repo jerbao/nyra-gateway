@@ -40,6 +40,8 @@ type window struct {
 	UsedPercent *float64 `json:"used_percent,omitempty"`
 	ResetsAt    string   `json:"resets_at,omitempty"`
 	Scope       string   `json:"scope"`
+
+	seconds int64
 }
 
 type account struct {
@@ -122,6 +124,9 @@ func buildAccount(family string, groupID uint, item control.CredentialItemRespon
 		limited := false
 		for _, source := range observation.Snapshot.QuotaWindows {
 			entry := window{Label: source.Label, Scope: source.Scope, ResetsAt: formatMS(source.ResetAtMS)}
+			if source.WindowSeconds != nil {
+				entry.seconds = *source.WindowSeconds
+			}
 			if source.Utilization != nil {
 				percent := *source.Utilization * 100
 				entry.UsedPercent = &percent
